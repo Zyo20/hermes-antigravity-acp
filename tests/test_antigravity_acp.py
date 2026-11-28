@@ -1,0 +1,704 @@
+"""Unit and mocked ACP protocol tests for the antigravity-acp Hermes plugin."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import queue
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_plugin_package():
+    """Load the plugin directory as package ``antigravity_acp`` using Hermes's layout."""
+    try:
+        import hermes_bootstrap  # noqa: F401
+    except ImportError:
+        pass
+    if "antigravity_acp" in sys.modules:
+        return sys.modules["antigravity_acp"]
+    init_path = PLUGIN_ROOT / "__init__.py"
+    spec = importlib.util.spec_from_file_location(
+        "antigravity_acp",
+        init_path,
+        submodule_search_locations=[str(PLUGIN_ROOT)],
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not create module spec for {init_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["antigravity_acp"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakePipeStdin(io.TextIOBase):
+    """Thread-safe writable stdin pipe feeding JSON-RPC requests into a fake ACP server."""
+
+    def __init__(self, on_line):
+        super().__init__()
+        self._buf = ""
+        self._on_line = on_line
+        self._closed = False
+        self.written_lines: list[str] = []
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, s: str) -> int:
+        if self._closed:
+            raise BrokenPipeError("stdin closed")
+        self._buf += s
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            self.written_lines.append(line)
+            self._on_line(line)
+        return len(s)
+
+    def flush(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self._closed = True
+        super().close()
+
+
+class _FakeQueueStream:
+    """Line-by-line blocking iterator backed by a Queue (``None`` signals EOF)."""
+
+    def __init__(self) -> None:
+        self._q: queue.Queue[str | None] = queue.Queue()
+        self._eof = False
+
+    def push(self, line: str) -> None:
+        self._q.put(line)
+
+    def close(self) -> None:
+        if not self._eof:
+            self._eof = True
+            self._q.put(None)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> str:
+        item = self._q.get()
+        if item is None:
+            raise StopIteration
+        return item
+
+
+class _FakeACPProcess:
+    """In-memory subprocess.Popen stand-in speaking ACP JSON-RPC over stdio."""
+
+    def __init__(self, handler, *, stderr_lines: list[str] | None = None, exit_code: int | None = None):
+        self._handler = handler
+        self.stdout = _FakeQueueStream()
+        self.stderr = _FakeQueueStream()
+        self.stdin = _FakePipeStdin(self._handle_stdin_line)
+        self.requests: list[dict] = []
+        self.client_responses: list[dict] = []
+        self.returncode: int | None = exit_code
+        self.terminated = False
+        self.killed = False
+        for line in stderr_lines or []:
+            self.stderr.push(line + "\n")
+        if exit_code is not None:
+            self.stdout.close()
+            self.stderr.close()
+
+    def _emit(self, payload: dict) -> None:
+        self.stdout.push(json.dumps(payload) + "\n")
+
+    def _handle_stdin_line(self, line: str) -> None:
+        if not line.strip():
+            return
+        msg = json.loads(line)
+        if "method" in msg:
+            self.requests.append(msg)
+            self._handler(msg, self._emit, self)
+        else:
+            self.client_responses.append(msg)
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = 0
+        self.stdout.close()
+        self.stderr.close()
+
+    def kill(self) -> None:
+        self.killed = True
+        if self.returncode is None:
+            self.returncode = -9
+        self.stdout.close()
+        self.stderr.close()
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+
+def _sample_session_payload() -> dict:
+    """Realistic ``session/new`` response matching ``agy acp --stdio`` shape."""
+    return {
+        "sessionId": "sess-123",
+        "configOptions": [
+            {
+                "id": "model",
+                "category": "model",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
+                    {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+                    {"value": "gpt-oss-120b-medium", "name": "GPT-OSS 120B Medium"},
+                ],
+            },
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "currentValue": "medium",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                    {"value": "xhigh", "name": "Extra High"},
+                ],
+            },
+        ],
+        "models": {
+            "currentModelId": "gemini-4-neon-medium",
+            "availableModels": [
+                {"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (low)"},
+                {"modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (medium)"},
+                {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (high)"},
+                {"modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (xhigh)"},
+                {"modelId": "gemini-3.8-flash-low", "name": "Gemini 3.8 Flash (low)"},
+                {"modelId": "gemini-3.8-flash-high", "name": "Gemini 3.8 Flash (high)"},
+                {"modelId": "claude-opus-5-5-low", "name": "Claude Opus 5.5 (low)"},
+                {"modelId": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 (medium)"},
+                {"modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (high)"},
+                {"modelId": "gpt-oss-120b-medium", "name": "GPT-OSS 120B Medium"},
+            ],
+        },
+        "_meta": {
+            "antigravity": {
+                "tier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+            }
+        },
+    }
+
+
+class CatalogTests(unittest.TestCase):
+    """Tests for catalog parsing and effort splitting in ``catalog.py``."""
+
+    @classmethod
+    def setUpClass(cls):
+        _load_plugin_package()
+        from antigravity_acp import catalog
+
+        cls.catalog = catalog
+
+    def test_parse_session_catalog_models_efforts_and_tier(self):
+        session = _sample_session_payload()
+        parsed = self.catalog.parse_session_catalog(session)
+
+        self.assertEqual(
+            parsed["model_ids"],
+            ["gemini-4-neon", "gemini-3.8-flash", "claude-opus-5-5", "gpt-oss-120b-medium"],
+        )
+        self.assertIn("gemini-4-neon-xhigh", parsed["available_model_ids"])
+        self.assertEqual(parsed["tier"], {"id": "g1-pro-tier", "name": "Google AI Pro"})
+
+        thought_levels = parsed["thought_levels_by_model"]
+        self.assertEqual(thought_levels["gemini-4-neon"], ("low", "medium", "high", "xhigh"))
+        self.assertEqual(thought_levels["gemini-3.8-flash"], ("low", "high"))
+        self.assertEqual(thought_levels["claude-opus-5-5"], ("low", "medium", "high"))
+        self.assertEqual(thought_levels["gpt-oss-120b-medium"], ())
+
+        by_id = {row["id"]: row for row in parsed["models"]}
+        self.assertEqual(by_id["gemini-4-neon"]["label"], "Gemini 4 Neon")
+        self.assertEqual(by_id["gemini-4-neon"]["note"], "efforts: low/medium/high/xhigh")
+        self.assertEqual(by_id["gpt-oss-120b-medium"]["note"], "")
+
+    def test_parse_session_catalog_fallback_without_config_options(self):
+        session = {
+            "sessionId": "sess-legacy",
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    {"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon"},
+                    {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon"},
+                    {"modelId": "gpt-oss-120b-medium", "name": "GPT-OSS 120B Medium"},
+                ],
+            },
+        }
+        parsed = self.catalog.parse_session_catalog(session)
+        self.assertEqual(parsed["model_ids"], ["gemini-4-neon", "gpt-oss-120b-medium"])
+        self.assertIsNone(parsed["tier"])
+
+    def test_split_model_and_effort(self):
+        base_models = ("gemini-4-neon", "claude-opus-5-5", "gpt-oss-120b-medium")
+
+        self.assertEqual(self.catalog.split_model_and_effort("gemini-4-neon", base_models), ("gemini-4-neon", None))
+        self.assertEqual(self.catalog.split_model_and_effort("gemini-4-neon-xhigh", base_models), ("gemini-4-neon", "xhigh"))
+        self.assertEqual(self.catalog.split_model_and_effort("claude-opus-5-5-low", base_models), ("claude-opus-5-5", "low"))
+        # Fixed ID ending in -medium stays intact when it's in base_models!
+        self.assertEqual(
+            self.catalog.split_model_and_effort("gpt-oss-120b-medium", base_models),
+            ("gpt-oss-120b-medium", None),
+        )
+        # Unknown model passes through unchanged
+        self.assertEqual(self.catalog.split_model_and_effort("custom-model-high", base_models), ("custom-model-high", None))
+
+
+class ClientProtocolTests(unittest.TestCase):
+    """Mocked ACP protocol tests for ``AntigravityACPClient``."""
+
+    @classmethod
+    def setUpClass(cls):
+        _load_plugin_package()
+        from antigravity_acp.client import AntigravityACPClient
+
+        cls.AntigravityACPClient = AntigravityACPClient
+
+    def setUp(self):
+        self.AntigravityACPClient.clear_caches()
+
+    def tearDown(self):
+        self.AntigravityACPClient.clear_caches()
+
+    def _make_client_with_fake_proc(self, fake_proc: _FakeACPProcess):
+        client = self.AntigravityACPClient(command="agy", args=["acp", "--stdio"])
+        patcher = mock.patch.object(client, "_spawn", return_value=fake_proc)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return client
+
+    def test_set_config_options_usage_context_size_images_and_permission_cancel_non_streaming(self):
+        session_payload = _sample_session_payload()
+        captured_prompt_params: list[dict] = []
+        captured_config_calls: list[dict] = []
+
+        def handler(msg, emit, proc):
+            method = msg["method"]
+            req_id = msg["id"]
+            if method == "initialize":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": session_payload})
+            elif method == "session/set_config_option":
+                captured_config_calls.append(msg["params"])
+                # Return updated configOptions reflecting the selected model's supported thought levels (low, medium, high)
+                updated_opts = [
+                    session_payload["configOptions"][0],
+                    {
+                        "id": "thought_level",
+                        "category": "thought_level",
+                        "currentValue": "high",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"},
+                        ],
+                    },
+                ]
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": updated_opts}})
+            elif method == "session/prompt":
+                captured_prompt_params.append(msg["params"])
+                # Server emits a permission request (must be cancelled by client!), usage_update, thought & message chunks
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": "perm-1",
+                    "method": "session/request_permission",
+                    "params": {"sessionId": "sess-123", "toolCall": {"title": "Run shell"}},
+                })
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-123",
+                        "update": {"sessionUpdate": "usage_update", "size": 200000, "used": 42},
+                    },
+                })
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-123",
+                        "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Thinking..."}},
+                    },
+                })
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-123",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "PONG"}},
+                    },
+                })
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {
+                            "inputTokens": 120,
+                            "outputTokens": 18,
+                            "totalTokens": 150,
+                            "cachedReadTokens": 30,
+                            "thoughtTokens": 12,
+                        },
+                    },
+                })
+
+        fake_proc = _FakeACPProcess(handler)
+        client = self._make_client_with_fake_proc(fake_proc)
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is in this image?"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+                ],
+            }
+        ]
+        # Request claude-opus-5-5 with xhigh effort -> should clamp thought_level to "high"
+        completion = client.chat.completions.create(
+            model="claude-opus-5-5",
+            messages=messages,
+            reasoning_effort="xhigh",
+            stream=False,
+        )
+
+        # 1. Verify config options: model + clamped thought_level
+        self.assertEqual(
+            captured_config_calls,
+            [
+                {"sessionId": "sess-123", "configId": "model", "value": "claude-opus-5-5"},
+                {"sessionId": "sess-123", "configId": "thought_level", "value": "high"},
+            ],
+        )
+
+        # 2. Verify image prompt block forwarded
+        self.assertEqual(len(captured_prompt_params), 1)
+        blocks = captured_prompt_params[0]["prompt"]
+        self.assertEqual(blocks[0]["type"], "text")
+        self.assertEqual(blocks[1], {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"})
+
+        # 3. Verify permission request was cancelled (never auto-approved)
+        self.assertEqual(
+            fake_proc.client_responses,
+            [{"jsonrpc": "2.0", "id": "perm-1", "result": {"outcome": {"outcome": "cancelled"}}}],
+        )
+
+        # 4. Verify response text, reasoning, and real usage fields
+        self.assertEqual(completion.choices[0].message.content, "PONG")
+        self.assertEqual(completion.choices[0].message.reasoning, "Thinking...")
+        self.assertEqual(completion.usage.prompt_tokens, 120)
+        self.assertEqual(completion.usage.completion_tokens, 18)
+        self.assertEqual(completion.usage.total_tokens, 150)
+        self.assertEqual(completion.usage.prompt_tokens_details.cached_tokens, 30)
+        self.assertEqual(completion.usage.completion_tokens_details.reasoning_tokens, 12)
+
+        # 5. Verify usage_update.size cached as model context length & local totals updated
+        self.assertEqual(self.AntigravityACPClient.get_cached_context_length("claude-opus-5-5"), 200000)
+        self.assertEqual(self.AntigravityACPClient.get_cached_context_length("claude-opus-5-5-high"), 200000)
+        totals = self.AntigravityACPClient.get_local_usage_totals()
+        self.assertEqual(totals["requests"], 1)
+        self.assertEqual(totals["input_tokens"], 120)
+        self.assertEqual(totals["output_tokens"], 18)
+        self.assertEqual(totals["cached_tokens"], 30)
+        self.assertEqual(totals["thought_tokens"], 12)
+        self.assertEqual(totals["total_tokens"], 150)
+
+    def test_streaming_populates_usage_on_final_chunk(self):
+        session_payload = _sample_session_payload()
+
+        def handler(msg, emit, proc):
+            method = msg["method"]
+            req_id = msg["id"]
+            if method == "initialize":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": session_payload})
+            elif method == "session/set_config_option":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": session_payload["configOptions"]}})
+            elif method == "session/prompt":
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-123",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "PONG"}},
+                    },
+                })
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {
+                            "inputTokens": 55,
+                            "outputTokens": 7,
+                            "totalTokens": 62,
+                            "cachedReadTokens": 10,
+                            "thoughtTokens": 4,
+                        },
+                    },
+                })
+
+        fake_proc = _FakeACPProcess(handler)
+        client = self._make_client_with_fake_proc(fake_proc)
+
+        chunks = list(
+            client.chat.completions.create(
+                model="gemini-3.8-flash",
+                messages=[{"role": "user", "content": "Say PONG"}],
+                extra_body={"reasoning": {"effort": "low"}},
+                stream=True,
+            )
+        )
+
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertEqual(chunks[0].choices[0].delta.content, "PONG")
+        final_usage = chunks[-1].usage
+        self.assertEqual(final_usage.prompt_tokens, 55)
+        self.assertEqual(final_usage.completion_tokens, 7)
+        self.assertEqual(final_usage.total_tokens, 62)
+        self.assertEqual(final_usage.prompt_tokens_details.cached_tokens, 10)
+        self.assertEqual(final_usage.completion_tokens_details.reasoning_tokens, 4)
+
+    def test_cancel_sets_event_and_aborts_cleanly(self):
+        client = self.AntigravityACPClient(command="agy", args=["acp", "--stdio"])
+        fake_proc = _FakeACPProcess(lambda *a: None)
+        with client._active_process_lock:
+            client._active_processes.add(fake_proc)
+
+        client.cancel()
+        self.assertTrue(client._cancelled.is_set())
+        self.assertTrue(client.is_closed)
+        self.assertTrue(fake_proc.terminated)
+
+        # Calling _spawn after cancel must abort cleanly
+        with mock.patch("agent.acp_client.ACPClient._spawn", return_value=fake_proc):
+            with self.assertRaises(RuntimeError) as ctx:
+                client._spawn()
+        self.assertIn("cancelled", str(ctx.exception).lower())
+
+        # Cancelling mid-_spawn (simulated by cancel() during super()._spawn()) must terminate the new process
+        client2 = self.AntigravityACPClient(command="agy", args=["acp", "--stdio"])
+        spawned_proc = _FakeACPProcess(lambda *a: None)
+
+        def fake_super_spawn():
+            client2._cancelled.set()
+            return spawned_proc
+
+        with mock.patch("agent.acp_client.ACPClient._spawn", side_effect=fake_super_spawn):
+            with self.assertRaises(RuntimeError):
+                client2._spawn()
+        self.assertTrue(spawned_proc.terminated)
+
+    def test_early_exit_error_guidance(self):
+        client = self.AntigravityACPClient(command="agy", args=["acp", "--stdio"])
+
+        auth_msg = client.early_exit_error("Error: user is not logged in / authentication required")
+        self.assertIsNotNone(auth_msg)
+        self.assertIn("agy acp --login", auth_msg)
+
+        subcmd_msg = client.early_exit_error("error: unknown subcommand 'acp'")
+        self.assertIsNotNone(subcmd_msg)
+        self.assertIn("agy update", subcmd_msg)
+
+        self.assertIsNone(client.early_exit_error("some unrelated warning"))
+
+
+class ProfileTests(unittest.TestCase):
+    """Tests for ``AntigravityACPProfile`` and error classification in ``profile.py``."""
+
+    @classmethod
+    def setUpClass(cls):
+        _load_plugin_package()
+        from antigravity_acp import profile as profile_mod
+        from antigravity_acp.client import AntigravityACPClient
+
+        cls.profile_mod = profile_mod
+        cls.profile = profile_mod.ANTIGRAVITY_ACP_PROFILE
+        cls.AntigravityACPClient = AntigravityACPClient
+
+    def setUp(self):
+        self.AntigravityACPClient.clear_caches()
+
+    def tearDown(self):
+        self.AntigravityACPClient.clear_caches()
+
+    def test_setup_status_missing_cli_unauthenticated_and_authenticated(self):
+        from hermes_cli.auth_constants import AuthError
+
+        # 1. Missing CLI (AuthError)
+        with mock.patch(
+            "hermes_cli.auth.resolve_external_process_provider_credentials",
+            side_effect=AuthError("agy CLI not found"),
+        ):
+            status = self.profile.setup_status()
+        self.assertFalse(status["available"])
+        self.assertFalse(status["logged_in"])
+        self.assertIsNone(status["login_command"])
+        self.assertIn("agy CLI not found", status["detail"])
+
+        # 2. Unauthenticated (-32000)
+        fake_client_unauth = mock.Mock()
+        fake_client_unauth.probe_session.side_effect = RuntimeError(
+            "Antigravity ACP session/new failed: (-32000) Authentication required"
+        )
+        with (
+            mock.patch(
+                "hermes_cli.auth.resolve_external_process_provider_credentials",
+                return_value={"command": "/usr/local/bin/agy", "args": ["acp", "--stdio"]},
+            ),
+            mock.patch.object(self.profile, "create_client", return_value=fake_client_unauth),
+        ):
+            status = self.profile.setup_status()
+        self.assertTrue(status["available"])
+        self.assertFalse(status["logged_in"])
+        self.assertEqual(status["login_command"], ["/usr/local/bin/agy", "acp", "--login"])
+
+        # 3. Authenticated tier response
+        fake_client_ok = mock.Mock()
+        fake_client_ok.probe_session.return_value = {
+            "models": [{"id": "gemini-4-neon", "label": "Gemini 4 Neon", "note": ""}],
+            "model_ids": ["gemini-4-neon", "gemini-3.8-flash"],
+            "tier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+        }
+        with (
+            mock.patch(
+                "hermes_cli.auth.resolve_external_process_provider_credentials",
+                return_value={"command": "agy", "args": ["acp", "--stdio"]},
+            ),
+            mock.patch.object(self.profile, "create_client", return_value=fake_client_ok),
+        ):
+            status = self.profile.setup_status()
+        self.assertTrue(status["available"])
+        self.assertTrue(status["logged_in"])
+        self.assertEqual(status["plan"], "Google AI Pro")
+        self.assertIn("2 models", status["detail"])
+
+    def test_discover_models_and_fetch_models_consistency_and_fallback(self):
+        fake_client = mock.Mock()
+        fake_client.probe_session.return_value = {
+            "models": [
+                {"id": "gemini-4-neon", "label": "Gemini 4 Neon", "note": "efforts: low/medium/high/xhigh"},
+                {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash", "note": "efforts: low/medium/high"},
+            ],
+            "model_ids": ["gemini-4-neon", "gemini-3.8-flash"],
+            "thought_levels_by_model": {
+                "gemini-4-neon": ("low", "medium", "high", "xhigh"),
+                "gemini-3.8-flash": ("low", "medium", "high"),
+            },
+            "tier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+        }
+        with mock.patch.object(self.profile, "create_client", return_value=fake_client):
+            discovered = self.profile.discover_models()
+            fetched = self.profile.fetch_models()
+
+        self.assertIsNotNone(discovered)
+        self.assertEqual([row["id"] for row in discovered], fetched)
+        self.assertEqual(fetched, ["gemini-4-neon", "gemini-3.8-flash"])
+
+        # Fallback returns None on error
+        broken_client = mock.Mock()
+        broken_client.probe_session.side_effect = RuntimeError("cli crashed")
+        with mock.patch.object(self.profile, "create_client", return_value=broken_client):
+            self.assertIsNone(self.profile.discover_models())
+            self.assertIsNone(self.profile.fetch_models())
+
+    def test_fetch_account_usage_returns_snapshot_without_fabricated_percentages(self):
+        from agent.account_usage import AccountUsageSnapshot
+
+        with self.AntigravityACPClient._state_lock:
+            self.AntigravityACPClient._cached_session_info = {
+                "models": [{"id": "gemini-4-neon", "label": "Gemini 4 Neon", "note": ""}],
+                "model_ids": ["gemini-4-neon", "gemini-3.8-flash"],
+                "tier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+            }
+            self.AntigravityACPClient._cached_session_at = sys.modules["time"].monotonic()
+            self.AntigravityACPClient._local_usage.update(
+                {
+                    "requests": 2,
+                    "input_tokens": 100,
+                    "output_tokens": 25,
+                    "cached_tokens": 10,
+                    "thought_tokens": 5,
+                    "total_tokens": 130,
+                }
+            )
+
+        snapshot = self.profile.fetch_account_usage()
+        self.assertIsInstance(snapshot, AccountUsageSnapshot)
+        self.assertEqual(snapshot.provider, "antigravity-acp")
+        self.assertEqual(snapshot.plan, "Google AI Pro")
+        self.assertEqual(snapshot.windows, ())  # No fabricated percentages
+        joined_details = "\n".join(snapshot.details)
+        self.assertIn("g1-pro-tier", joined_details)
+        self.assertIn("Models available: 2", joined_details)
+        self.assertIn("2 request(s)", joined_details)
+        self.assertIn("130 tokens", joined_details)
+
+    def test_build_api_kwargs_extras_forwarding(self):
+        self.assertEqual(
+            self.profile.build_api_kwargs_extras(reasoning_config={"enabled": True, "effort": "HIGH"}),
+            ({}, {"reasoning_effort": "high"}),
+        )
+        self.assertEqual(
+            self.profile.build_api_kwargs_extras(reasoning_config={"enabled": False, "effort": "high"}),
+            ({}, {}),
+        )
+        self.assertEqual(
+            self.profile.build_api_kwargs_extras(reasoning_config=None),
+            ({}, {}),
+        )
+
+    def test_classify_api_error_auth_and_rate_limit(self):
+        auth_res = self.profile.classify_api_error(
+            RuntimeError("fail"), message="Session failed: -32000 unauthenticated"
+        )
+        self.assertEqual(auth_res, {"reason": "auth", "retryable": False, "should_fallback": True})
+
+        quota_res = self.profile.classify_api_error(
+            RuntimeError("fail"), message="HTTP 429 RESOURCE_EXHAUSTED quota exceeded"
+        )
+        self.assertEqual(quota_res, {"reason": "rate_limit", "retryable": True, "should_fallback": True})
+
+        self.assertIsNone(self.profile.classify_api_error(RuntimeError("fail"), message="network reset"))
+
+    def test_supported_efforts_context_length_and_cache_invalidation(self):
+        self.assertEqual(self.profile.supported_reasoning_efforts("gemini-4-neon"), ("low", "medium", "high", "xhigh"))
+        self.assertEqual(self.profile.supported_reasoning_efforts("gemini-4-neon-high"), ("low", "medium", "high", "xhigh"))
+        self.assertEqual(self.profile.supported_reasoning_efforts("gpt-oss-120b-medium"), ())
+        self.assertIsNone(self.profile.supported_reasoning_efforts(""))
+
+        self.assertEqual(self.profile.get_model_context_length("claude-opus-5-5"), 200_000)
+        self.assertEqual(self.profile.get_model_context_length("claude-opus-5-5-high"), 200_000)
+        self.assertEqual(self.profile.get_model_context_length("gpt-oss-120b-medium"), 131_072)
+
+        with self.AntigravityACPClient._state_lock:
+            self.AntigravityACPClient._context_sizes["claude-opus-5-5"] = 250_000
+        self.assertEqual(self.profile.get_model_context_length("claude-opus-5-5-low"), 250_000)
+
+        self.profile.invalidate_catalog_cache()
+        self.assertIsNone(self.AntigravityACPClient.get_cached_session_info())
+        self.assertEqual(self.profile.get_model_context_length("claude-opus-5-5"), 200_000)
+
+
+if __name__ == "__main__":
+    unittest.main()
