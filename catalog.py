@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 PROVIDER_NAME = "antigravity-acp"
 PROVIDER_ALIASES = ("antigravity", "agy", "agy-acp")
+_PROVIDER_PREFIXES = tuple(p.lower() for p in (PROVIDER_NAME, *PROVIDER_ALIASES))
 MARKER_BASE_URL = "acp://antigravity"
 PLACEHOLDER_MODEL = "antigravity-acp"
 DEFAULT_COMMAND = "agy"
@@ -118,9 +119,23 @@ def extract_thought_level_options(config_options: Any) -> tuple[str, ...]:
     return ()
 
 
+def strip_provider_prefix(model: str) -> str:
+    """Strip a leading ``<provider>/`` or ``<provider>:`` prefix when present."""
+    text = str(model or "").strip()
+    if not text:
+        return ""
+    lower = text.lower()
+    for prefix in _PROVIDER_PREFIXES:
+        for sep in ("/", ":"):
+            marker = prefix + sep
+            if lower.startswith(marker):
+                return text[len(marker) :].strip()
+    return text
+
+
 def split_model_and_effort(requested_model: str, base_models: Iterable[str]) -> tuple[str, str | None]:
     """Split an effort suffix from ``requested_model`` when the prefix is a known base model."""
-    requested = str(requested_model or "").strip()
+    requested = strip_provider_prefix(requested_model)
     base_set = {str(m).strip() for m in base_models if str(m).strip()}
     if not requested:
         return ("", None)

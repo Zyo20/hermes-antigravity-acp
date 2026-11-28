@@ -26,6 +26,7 @@ from .catalog import (
     PROVIDER_NAME,
     build_account_usage_snapshot,
     split_model_and_effort,
+    strip_provider_prefix,
 )
 from .client import AntigravityACPClient
 
@@ -217,8 +218,15 @@ class AntigravityACPProfile(ProviderProfile):
                 return ({}, {"reasoning_effort": effort})
         return ({}, {})
 
+    def normalize_model_id(self, model: str, *, api_key: str = "") -> str | None:
+        del api_key
+        cleaned = strip_provider_prefix(model)
+        if not cleaned:
+            return None
+        return MODEL_ALIASES.get(cleaned.lower(), cleaned)
+
     def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
-        model_id = str(model or "").strip()
+        model_id = strip_provider_prefix(model or "")
         if not model_id:
             return None
         cached = AntigravityACPClient.get_cached_session_info()
@@ -237,7 +245,7 @@ class AntigravityACPProfile(ProviderProfile):
         return None
 
     def get_model_context_length(self, model: str) -> int | None:
-        model_id = str(model or "").strip()
+        model_id = strip_provider_prefix(model or "")
         if not model_id:
             return None
         cached = AntigravityACPClient.get_cached_context_length(model_id)

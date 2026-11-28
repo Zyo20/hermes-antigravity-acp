@@ -260,6 +260,22 @@ class CatalogTests(unittest.TestCase):
         # Unknown model passes through unchanged
         self.assertEqual(self.catalog.split_model_and_effort("custom-model-high", base_models), ("custom-model-high", None))
 
+    def test_strip_provider_prefix_and_prefixed_effort_splitting(self):
+        self.assertEqual(self.catalog.strip_provider_prefix("antigravity-acp/gemini-4-hydrogen"), "gemini-4-hydrogen")
+        self.assertEqual(self.catalog.strip_provider_prefix("agy:gemini-4-neon-xhigh"), "gemini-4-neon-xhigh")
+        self.assertEqual(self.catalog.strip_provider_prefix("ANTIGRAVITY/claude-opus-5-5"), "claude-opus-5-5")
+        self.assertEqual(self.catalog.strip_provider_prefix("gemini-4-neon"), "gemini-4-neon")
+
+        base_models = ("gemini-4-neon", "gemini-4-hydrogen")
+        self.assertEqual(
+            self.catalog.split_model_and_effort("antigravity-acp/gemini-4-hydrogen", base_models),
+            ("gemini-4-hydrogen", None),
+        )
+        self.assertEqual(
+            self.catalog.split_model_and_effort("agy:gemini-4-neon-xhigh", base_models),
+            ("gemini-4-neon", "xhigh"),
+        )
+
 
 class ClientProtocolTests(unittest.TestCase):
     """Mocked ACP protocol tests for ``AntigravityACPClient``."""
@@ -761,6 +777,47 @@ class ClientProtocolTests(unittest.TestCase):
         self.assertIn("FALLBACK_SYS_CONTENT", prompt_text)
         self.assertIn("Hello", prompt_text)
 
+    def test_prefixed_model_id_selects_expected_acp_model(self):
+        session_payload = _sample_session_payload()
+        session_payload["configOptions"][0]["options"].append(
+            {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+        )
+        captured_config_calls: list[dict] = []
+
+        def handler(msg, emit, proc):
+            method = msg["method"]
+            req_id = msg["id"]
+            if method == "initialize":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": session_payload})
+            elif method == "session/set_config_option":
+                captured_config_calls.append(msg["params"])
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": session_payload["configOptions"]}})
+            elif method == "session/prompt":
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-123",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "HYDROGEN_OK"}},
+                    },
+                })
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 15, "outputTokens": 2, "totalTokens": 17}}})
+
+        fake_proc = _FakeACPProcess(handler)
+        client = self._make_client_with_fake_proc(fake_proc)
+
+        completion = client.chat.completions.create(
+            model="antigravity-acp/gemini-4-hydrogen",
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+        self.assertEqual(completion.choices[0].message.content, "HYDROGEN_OK")
+        self.assertEqual(
+            captured_config_calls,
+            [{"sessionId": "sess-123", "configId": "model", "value": "gemini-4-hydrogen"}],
+        )
+
 
 class ProfileTests(unittest.TestCase):
     """Tests for ``AntigravityACPProfile`` and error classification in ``profile.py``."""
@@ -937,6 +994,16 @@ class ProfileTests(unittest.TestCase):
         self.profile.invalidate_catalog_cache()
         self.assertIsNone(self.AntigravityACPClient.get_cached_session_info())
         self.assertEqual(self.profile.get_model_context_length("claude-opus-5-5"), 200_000)
+
+    def test_normalize_and_prefixed_profile_helpers(self):
+        self.assertEqual(self.profile.normalize_model_id("antigravity-acp/gemini-4-hydrogen"), "gemini-4-hydrogen")
+        self.assertEqual(self.profile.normalize_model_id("agy:neon"), "gemini-4-neon")
+        self.assertIsNone(self.profile.normalize_model_id(""))
+        self.assertEqual(
+            self.profile.supported_reasoning_efforts("antigravity-acp/gemini-4-hydrogen"),
+            ("low", "medium", "high", "xhigh"),
+        )
+        self.assertEqual(self.profile.get_model_context_length("antigravity-acp/claude-opus-5-5"), 200_000)
 
 
 if __name__ == "__main__":

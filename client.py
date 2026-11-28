@@ -29,6 +29,7 @@ from .catalog import (
     extract_thought_level_options,
     parse_session_catalog,
     split_model_and_effort,
+    strip_provider_prefix,
 )
 
 logger = logging.getLogger(__name__)
@@ -173,7 +174,7 @@ class AntigravityACPClient(ACPClient):
     @classmethod
     def get_cached_context_length(cls, model: str) -> int | None:
         """Return the last server-reported context size for ``model`` or its effort-stripped base."""
-        key = str(model or "").strip()
+        key = strip_provider_prefix(model)
         if not key:
             return None
         with cls._state_lock:
@@ -604,7 +605,7 @@ class AntigravityACPClient(ACPClient):
                 cls._context_sizes[model_key] = size
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
-        requested_model = str(model or "").strip()
+        requested_model = strip_provider_prefix(model or "")
         system_append = getattr(self._call_state, "system_append", None)
         user_prompt = getattr(self._call_state, "user_prompt", None)
 
