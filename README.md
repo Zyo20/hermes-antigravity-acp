@@ -79,9 +79,25 @@ reply and only new tool results / user messages, just those new messages are sen
 (`New messages since your last reply: ...`). That skips process start-up and `session/new`, and lets the backend
 serve the earlier context from cache (`cachedReadTokens`).
 
+Two things work together here. The plugin keeps the `agy` conversation open, so only the new message is sent.
+Google's prompt caching then recognises the unchanged earlier part of that conversation and reuses its work
+instead of processing it again.
+
+Measured on a live Hermes gateway (Discord, `gemini-4-hydrogen`, `agy` 1.5.19, ~70 KB Hermes system prompt):
+
+| | Cold call (1st message) | Warm hit (2nd message) |
+| --- | --- | --- |
+| Latency | 7.1 s | 4.4 s |
+| Prompt sent to `agy` | 70,588 B | 141 B |
+| ACP requests | `initialize`, `session/new`, 2× `set_config_option`, `session/prompt` | `session/prompt` only |
+| Uncached input tokens | 27,913 | 2,420 |
+| Cached input tokens | 0 | 25,856 (~91% of input) |
+
+That is about 11× fewer uncached input tokens per turn, so warm turns are faster and use far less quota.
+
 Anything else takes the normal cold path with the full history: edited or compressed history, a retried request,
 a reply produced by a fallback model, or a different model / reasoning effort / tool list / cwd. The trace line's
-`warm=` field shows `hit(turn=N)` or the miss reason (`miss:history-changed@3`, `miss:reply-differs`, ...).
+`warm=` field shows `hit(turn=N)` or the miss reason (`miss:none-idle`, `miss:other-config(idle=N)`, `miss:reply-differs`, or `miss:history-changed@N/M[...]` with the field, lengths, offset and a short snippet of what changed).
 
 - `HERMES_ANTIGRAVITY_ACP_WARM_SESSIONS` (default `2`): idle sessions kept, least recently used evicted first; `0` disables reuse.
 - `HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS` (default `900`): idle sessions older than this are closed.
