@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ import shutil
 import subprocess
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -35,6 +36,7 @@ from .catalog import (
     strip_provider_prefix,
 )
 from .quota import classify_quota, parse_quota_details, summarize_quota
+from .warm import POOL, ACPConnection, WarmSession, message_key, reply_signature, warm_capacity
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +59,10 @@ _CALL_STATE_ATTRS = (
     "user_prompt",
     "system_prompt_attached",
     "trace",
+    "messages",
+    "warm_key",
 )
+_DELTA_HEADER = "New messages since your last reply:"
 _TRACE_MAX_TOOLS = 12
 _TRACE_PREVIEW_CHARS = 200
 _SLOW_CALL_SECONDS = 60.0
@@ -222,6 +227,8 @@ class AntigravityACPClient(ACPClient):
         super().__init__(**kwargs)
         self._cancelled = threading.Event()
         self._call_state = threading.local()
+        self._leased: set[ACPConnection] = set()
+        self._lease_lock = threading.Lock()
 
     @classmethod
     def _store_session_info(cls, info: dict[str, Any]) -> None:
@@ -265,11 +272,20 @@ class AntigravityACPClient(ACPClient):
             cls._cached_session_at = 0.0
             cls._context_sizes.clear()
             cls._local_usage = _empty_usage_totals()
+        POOL.clear()
 
     def cancel(self) -> None:
         """Mark the client cancelled and terminate active ACP child processes."""
         self._cancelled.set()
         self.close()
+
+    def close(self) -> None:
+        """Terminate this client's in-flight ACP processes; parked warm sessions in the shared pool survive."""
+        with self._lease_lock:
+            leased, self._leased = list(self._leased), set()
+        for conn in leased:
+            conn.close()
+        super().close()
 
     def _spawn(self) -> Any:
         if self._cancelled.is_set():
@@ -608,6 +624,8 @@ class AntigravityACPClient(ACPClient):
         self._call_state.usage = None
         self._call_state.context_size = None
         self._call_state.active_model = model
+        self._call_state.messages = list(messages) if isinstance(messages, list) else None
+        self._call_state.warm_key = self._warm_key(model, tools, tool_choice)
         try:
             result = super()._create_chat_completion(
                 model=model,
@@ -630,6 +648,110 @@ class AntigravityACPClient(ACPClient):
         finally:
             self._clear_call_state()
 
+    def _open_connection(self) -> ACPConnection:
+        """Spawn ``agy acp``; the process is owned by the returned connection, not the client's process set."""
+        proc = self._spawn()
+        with self._active_process_lock:
+            self._active_processes.discard(proc)
+        conn = ACPConnection(proc)
+        with self._lease_lock:
+            self._leased.add(conn)
+        return conn
+
+    def _release_connection(self, conn: ACPConnection, *, keep: bool) -> None:
+        with self._lease_lock:
+            self._leased.discard(conn)
+        if not keep:
+            conn.close()
+
+    def _conn_request(
+        self,
+        conn: ACPConnection,
+        method: str,
+        params: dict[str, Any],
+        *,
+        deadline: float,
+        text_parts: list[str] | None = None,
+        reasoning_parts: list[str] | None = None,
+        allow_file_requests: bool = True,
+    ) -> Any:
+        proc = conn.proc
+        request_id = conn.next_id()
+        started = time.monotonic()
+        try:
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n")
+            proc.stdin.flush()
+        except OSError as exc:
+            if not isinstance(exc, BrokenPipeError) and exc.errno != errno.EINVAL:
+                raise
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+            if proc.poll() is None:
+                raise
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                msg = conn.inbox.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if self._handle_server_message(
+                msg,
+                process=proc,
+                cwd=self._acp_cwd,
+                text_parts=text_parts,
+                reasoning_parts=reasoning_parts,
+                allow_file_requests=allow_file_requests,
+            ) or msg.get("id") != request_id:
+                continue
+            self._trace_timing(method, time.monotonic() - started, error="error" in msg)
+            if "error" in msg:
+                err = msg.get("error") or {}
+                raise AntigravityACPError(self._request_error(method, err), method=method, error=err)
+            return msg.get("result")
+        if proc.poll() is not None:
+            conn.stderr_pump.join(timeout=1.0)
+            stderr_text = "\n".join(conn.stderr_tail).strip()
+            if (vendor_error := self.early_exit_error(stderr_text)) is not None:
+                raise RuntimeError(vendor_error)
+            raise RuntimeError(f"{self.label} process exited early: {stderr_text or f'exit code {proc.returncode}'}")
+        raise TimeoutError(f"Timed out waiting for {self.label} response to {method}.")
+
+    def _drain_connection(self, conn: ACPConnection) -> None:
+        """Answer/discard messages a parked session emitted after its last reply (late updates, stray requests)."""
+        while True:
+            try:
+                msg = conn.inbox.get_nowait()
+            except queue.Empty:
+                return
+            self._handle_server_message(
+                msg, process=conn.proc, cwd=self._acp_cwd, text_parts=None, reasoning_parts=None,
+            )
+
+    def _start_session(
+        self,
+        conn: ACPConnection,
+        *,
+        deadline: float,
+        allow_file_requests: bool = True,
+        system_prompt_append: str | None = None,
+    ) -> dict[str, Any]:
+        """``initialize`` + ``session/new`` on ``conn``; returns the ``session/new`` result."""
+
+        def _request(method: str, params: dict[str, Any]) -> Any:
+            return self._conn_request(conn, method, params, deadline=deadline, allow_file_requests=allow_file_requests)
+
+        conn.init_result = _request("initialize", _INITIALIZE_PARAMS)
+        use_sys_meta = bool(system_prompt_append) and _supports_system_prompt_append(conn.init_result)
+        self._call_state.system_prompt_attached = use_sys_meta
+        session_params: dict[str, Any] = {"cwd": self._acp_cwd, "mcpServers": []}
+        if use_sys_meta:
+            session_params["_meta"] = {"antigravity": {"systemPrompt": {"append": system_prompt_append}}}
+        session = _request("session/new", session_params) or {}
+        conn.session = session
+        conn.session_id = str(session.get("sessionId") or "").strip()
+        if not conn.session_id:
+            raise RuntimeError(f"{self.label} did not return a sessionId.")
+        return session
+
     @contextlib.contextmanager
     def _session(
         self,
@@ -638,92 +760,20 @@ class AntigravityACPClient(ACPClient):
         allow_file_requests: bool = True,
         system_prompt_append: str | None = None,
     ) -> Iterator[tuple[dict[str, Any], Any]]:
-        """Start one ACP process and yield its ``session/new`` result plus request callable."""
-        proc = self._spawn()
-        inbox: queue.Queue[dict[str, Any]] = queue.Queue()
-        stderr_tail: deque[str] = deque(maxlen=40)
-
-        def _decode(line: str) -> dict[str, Any]:
-            try:
-                return json.loads(line)
-            except Exception:
-                return {"raw": line.rstrip("\n")}
-
-        def _pump(stream: Any, sink: Any) -> None:
-            for line in stream or ():
-                sink(line)
-
-        threading.Thread(target=_pump, args=(proc.stdout, lambda line: inbox.put(_decode(line))), daemon=True).start()
-        stderr_pump = threading.Thread(
-            target=_pump,
-            args=(proc.stderr, lambda line: stderr_tail.append(line.rstrip("\n"))),
-            daemon=True,
-        )
-        stderr_pump.start()
-        request_ids = iter(range(1, 1 << 62))
-        session_deadline = time.monotonic() + timeout_seconds
-
-        def _request(
-            method: str,
-            params: dict[str, Any],
-            *,
-            text_parts: list[str] | None = None,
-            reasoning_parts: list[str] | None = None,
-        ) -> Any:
-            request_id = next(request_ids)
-            started = time.monotonic()
-            try:
-                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n")
-                proc.stdin.flush()
-            except OSError as exc:
-                if not isinstance(exc, BrokenPipeError) and exc.errno != errno.EINVAL:
-                    raise
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=5)
-                if proc.poll() is None:
-                    raise
-            while time.monotonic() < session_deadline and proc.poll() is None:
-                try:
-                    msg = inbox.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if self._handle_server_message(
-                    msg,
-                    process=proc,
-                    cwd=self._acp_cwd,
-                    text_parts=text_parts,
-                    reasoning_parts=reasoning_parts,
-                    allow_file_requests=allow_file_requests,
-                ) or msg.get("id") != request_id:
-                    continue
-                self._trace_timing(method, time.monotonic() - started, error="error" in msg)
-                if "error" in msg:
-                    err = msg.get("error") or {}
-                    raise AntigravityACPError(self._request_error(method, err), method=method, error=err)
-                return msg.get("result")
-            if proc.poll() is not None:
-                stderr_pump.join(timeout=1.0)
-                stderr_text = "\n".join(stderr_tail).strip()
-                if (vendor_error := self.early_exit_error(stderr_text)) is not None:
-                    raise RuntimeError(vendor_error)
-                raise RuntimeError(f"{self.label} process exited early: {stderr_text or f'exit code {proc.returncode}'}")
-            raise TimeoutError(f"Timed out waiting for {self.label} response to {method}.")
-
+        """Start a throwaway ACP session and yield its ``session/new`` result plus a request callable."""
+        deadline = time.monotonic() + timeout_seconds
+        conn = self._open_connection()
         try:
-            init_result = _request("initialize", _INITIALIZE_PARAMS)
-            use_sys_meta = bool(system_prompt_append) and _supports_system_prompt_append(init_result)
-            self._call_state.system_prompt_attached = use_sys_meta
+            session = self._start_session(
+                conn, deadline=deadline, allow_file_requests=allow_file_requests, system_prompt_append=system_prompt_append
+            )
 
-            session_params: dict[str, Any] = {"cwd": self._acp_cwd, "mcpServers": []}
-            if use_sys_meta:
-                session_params["_meta"] = {"antigravity": {"systemPrompt": {"append": system_prompt_append}}}
+            def _request(method: str, params: dict[str, Any], **kw: Any) -> Any:
+                return self._conn_request(conn, method, params, deadline=deadline, allow_file_requests=allow_file_requests, **kw)
 
-            session = _request("session/new", session_params) or {}
-            if not str(session.get("sessionId") or "").strip():
-                raise RuntimeError(f"{self.label} did not return a sessionId.")
             yield session, _request
         finally:
-            self._release_process(proc)
+            self._release_connection(conn, keep=False)
 
     @classmethod
     def _record_usage(cls, usage: dict[str, Any]) -> None:
@@ -760,13 +810,164 @@ class AntigravityACPClient(ACPClient):
         finally:
             self._log_trace(trace, text=text, error=error)
 
+    def _warm_key(self, model: str | None, tools: Any, tool_choice: Any) -> str:
+        """Everything a parked session is bound to besides history: command, cwd, model/effort, tools, routing."""
+        payload = [
+            self._acp_command,
+            list(self._acp_args),
+            self._acp_cwd,
+            strip_provider_prefix(model or ""),
+            getattr(self._call_state, "requested_effort", None),
+            tools or [],
+            tool_choice,
+            _system_prompt_mode(),
+        ]
+        blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
     def _run_prompt_inner(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
+        deadline = time.monotonic() + timeout_seconds
+        messages = getattr(self._call_state, "messages", None)
+        warm_key = getattr(self._call_state, "warm_key", None)
+        trace = getattr(self._call_state, "trace", None)
+        pool_key = warm_key if warm_key and isinstance(messages, list) and messages and warm_capacity() > 0 else None
+        if pool_key is None:
+            if isinstance(trace, dict):
+                trace["warm"] = "off"
+            return self._run_cold(prompt_text, deadline=deadline, model=model, pool_key=None)
+        ws, start, reason = POOL.checkout(pool_key, messages)
+        if ws is not None:
+            delta_prompt = self._render_delta_prompt(messages[start:])
+            if delta_prompt is not None:
+                if isinstance(trace, dict):
+                    trace["warm"] = f"hit(turn={ws.turns + 1})"
+                return self._run_warm(ws, messages, start, delta_prompt, deadline=deadline, model=model)
+            ws.conn.close()
+            reason = "miss:delta-too-large"
+        if isinstance(trace, dict):
+            trace["warm"] = reason
+        return self._run_cold(prompt_text, deadline=deadline, model=model, pool_key=pool_key)
+
+    @classmethod
+    def _render_delta_prompt(cls, delta: list[dict[str, Any]]) -> str | None:
+        """Prompt text for the messages added since a warm session's last reply, or None if it cannot be sent."""
+        entries = []
+        for message in delta:
+            if not isinstance(message, dict):
+                continue
+            role, rendered = cls._render_message_entry(message)
+            if not rendered:
+                continue
+            entries.append(f"System:\n{rendered}" if role in ("system", "developer") else rendered)
+        if not entries:
+            return None
+        text = f"{_DELTA_HEADER}\n\n" + "\n\n".join(entries) + f"\n\n{_PROMPT_FOOTER}"
+        return text if len(text.encode("utf-8")) <= _MAX_PROMPT_BYTES else None
+
+    def _finish_prompt(
+        self,
+        prompt_result: Any,
+        *,
+        text_parts: list[str],
+        model_key: str,
+        system_append: str | None,
+        effective_prompt: str,
+    ) -> str:
+        """Record usage/context size and turn agy's error-as-reply into an exception; returns the reply text."""
+        usage = prompt_result.get("usage") if isinstance(prompt_result, dict) else None
+        trace = getattr(self._call_state, "trace", None)
+        if isinstance(trace, dict) and isinstance(prompt_result, dict):
+            trace["stop_reason"] = prompt_result.get("stopReason")
+            trace["usage"] = usage
+        if isinstance(usage, dict):
+            self._call_state.usage = usage
+            self._record_usage(usage)
+        self._record_context_size(model_key, getattr(self._call_state, "context_size", None))
+        reply_text = "".join(text_parts)
+        if not isinstance(usage, dict) and (reply_error := _agy_error_from_reply(reply_text)) is not None:
+            self._dump_failed_request(system_append, effective_prompt)
+            raise AntigravityACPError(
+                self._request_error("session/prompt", reply_error),
+                method="session/prompt",
+                error=reply_error,
+                http_status=reply_error["code"],
+            )
+        return reply_text
+
+    def _run_warm(
+        self,
+        ws: WarmSession,
+        messages: list[dict[str, Any]],
+        start: int,
+        delta_prompt: str,
+        *,
+        deadline: float,
+        model: str | None,
+    ) -> tuple[str, str]:
+        conn = ws.conn
+        with self._lease_lock:
+            self._leased.add(conn)
+        keep = False
+        try:
+            self._drain_connection(conn)
+            image_blocks = self._extract_image_blocks(messages[start:])
+            text_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            prompt_result = self._conn_request(
+                conn,
+                "session/prompt",
+                {"sessionId": conn.session_id, "prompt": [{"type": "text", "text": delta_prompt}, *image_blocks]},
+                deadline=deadline,
+                text_parts=text_parts,
+                reasoning_parts=reasoning_parts,
+            )
+            trace = getattr(self._call_state, "trace", None)
+            if isinstance(trace, dict):
+                trace.update(
+                    system_append_bytes=0,
+                    prompt_bytes=len(delta_prompt.encode("utf-8")),
+                    images=len(image_blocks),
+                    system_attached=None,
+                    active_model=ws.model_key or strip_provider_prefix(model or ""),
+                )
+            reply_text = self._finish_prompt(
+                prompt_result,
+                text_parts=text_parts,
+                model_key=ws.model_key,
+                system_append=None,
+                effective_prompt=delta_prompt,
+            )
+            ws.seen_keys = [message_key(m) for m in messages]
+            ws.reply = reply_signature(reply_text)
+            ws.turns += 1
+            keep = True
+            return reply_text, "".join(reasoning_parts)
+        finally:
+            self._release_connection(conn, keep=keep)
+            if keep:
+                POOL.checkin(ws)
+
+    def _run_cold(
+        self,
+        prompt_text: str,
+        *,
+        deadline: float,
+        model: str | None,
+        pool_key: str | None,
+    ) -> tuple[str, str]:
         requested_model = strip_provider_prefix(model or "")
         system_append = getattr(self._call_state, "system_append", None)
         user_prompt = getattr(self._call_state, "user_prompt", None)
+        messages = getattr(self._call_state, "messages", None)
+        conn = self._open_connection()
+        keep = False
 
-        with self._session(timeout_seconds, system_prompt_append=system_append) as (session, _request):
-            session_id = str(session.get("sessionId") or "").strip()
+        def _request(method: str, params: dict[str, Any], **kw: Any) -> Any:
+            return self._conn_request(conn, method, params, deadline=deadline, **kw)
+
+        try:
+            session = self._start_session(conn, deadline=deadline, system_prompt_append=system_append)
+            session_id = conn.session_id
             catalog = parse_session_catalog(session)
             self._store_session_info(catalog)
 
@@ -849,27 +1050,29 @@ class AntigravityACPClient(ACPClient):
                 trace["images"] = len(image_blocks)
                 trace["system_attached"] = bool(getattr(self._call_state, "system_prompt_attached", False))
                 trace["active_model"] = base_model or requested_model or catalog.get("current_model")
-                if isinstance(prompt_result, dict):
-                    trace["stop_reason"] = prompt_result.get("stopReason")
-                    trace["usage"] = prompt_result.get("usage")
-
-            usage = prompt_result.get("usage") if isinstance(prompt_result, dict) else None
-            if isinstance(usage, dict):
-                self._call_state.usage = usage
-                self._record_usage(usage)
 
             model_key = base_model or requested_model or str(catalog.get("current_model") or "").strip()
-            self._record_context_size(model_key, getattr(self._call_state, "context_size", None))
-            reply_text = "".join(text_parts)
-            if not isinstance(usage, dict) and (reply_error := _agy_error_from_reply(reply_text)) is not None:
-                self._dump_failed_request(system_append, effective_prompt)
-                raise AntigravityACPError(
-                    self._request_error("session/prompt", reply_error),
-                    method="session/prompt",
-                    error=reply_error,
-                    http_status=reply_error["code"],
+            reply_text = self._finish_prompt(
+                prompt_result,
+                text_parts=text_parts,
+                model_key=model_key,
+                system_append=system_append,
+                effective_prompt=effective_prompt,
+            )
+            if pool_key is not None and isinstance(messages, list):
+                ws = WarmSession(
+                    conn=conn,
+                    config_key=pool_key,
+                    seen_keys=[message_key(m) for m in messages],
+                    reply=reply_signature(reply_text),
+                    model_key=model_key,
                 )
+                keep = True
             return reply_text, "".join(reasoning_parts)
+        finally:
+            self._release_connection(conn, keep=keep)
+            if keep:
+                POOL.checkin(ws)
 
     def _handle_server_message(
         self,
@@ -970,6 +1173,7 @@ class AntigravityACPClient(ACPClient):
             f"elapsed={elapsed:.1f}s",
             f"first_text={'%.1fs' % first_text if isinstance(first_text, float) else 'none'}",
             f"stop={trace.get('stop_reason')}",
+            f"warm={trace.get('warm')}",
             f"usage(in={usage.get('inputTokens')},out={usage.get('outputTokens')},cached={usage.get('cachedReadTokens')})",
             f"sys_append={trace.get('system_append_bytes')}B(attached={trace.get('system_attached')})",
             f"prompt={trace.get('prompt_bytes')}B",

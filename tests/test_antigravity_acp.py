@@ -340,6 +340,217 @@ class QuotaParsingTests(unittest.TestCase):
         self.assertIsNone(self.quota.classify_quota({}))
 
 
+class WarmMatchingTests(unittest.TestCase):
+    """Pure history-matching rules in ``warm.py``."""
+
+    @classmethod
+    def setUpClass(cls):
+        _load_plugin_package()
+        from antigravity_acp import warm
+
+        cls.warm = warm
+
+    def _session(self, sent, reply_text):
+        ws = self.warm.WarmSession(
+            conn=mock.Mock(),
+            config_key="k",
+            seen_keys=[self.warm.message_key(m) for m in sent],
+            reply=self.warm.reply_signature(reply_text),
+        )
+        return ws
+
+    def test_message_key_ignores_ids_and_extra_fields(self):
+        key = self.warm.message_key
+        a = {"role": "assistant", "content": "x", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": '{"b": 1, "a": 2}'}}]}
+        b = {"role": "assistant", "content": "x ", "reasoning": "r", "tool_calls": [
+            {"id": "call_zz", "type": "function", "function": {"name": "f", "arguments": {"a": 2, "b": 1}}}]}
+        self.assertEqual(key(a), key(b))
+        self.assertNotEqual(key({"role": "user", "content": "x"}), key({"role": "user", "content": "y"}))
+
+    def test_reply_signature_and_assistant_matching(self):
+        raw = 'Let me check.\n<tool_call>{"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}</tool_call>'
+        sig = self.warm.reply_signature(raw)
+        self.assertEqual(sig, (("ls",), "Let me check."))
+        stored = {"role": "assistant", "content": "Let me check.", "tool_calls": [{"function": {"name": "ls", "arguments": "{}"}}]}
+        self.assertTrue(self.warm.assistant_matches(stored, sig))
+        self.assertTrue(self.warm.assistant_matches({**stored, "content": None}, sig))
+        self.assertFalse(self.warm.assistant_matches({**stored, "tool_calls": []}, sig))
+        self.assertFalse(self.warm.assistant_matches({"role": "assistant", "content": "Something else"}, (( ), "Hello")))
+
+    def test_match_delta_start_cases(self):
+        sent = [{"role": "system", "content": "S"}, {"role": "user", "content": "hi"}]
+        ws = self._session(sent, "Hello!")
+        reply = {"role": "assistant", "content": "Hello!"}
+        new_user = {"role": "user", "content": "next"}
+        self.assertEqual(self.warm.match_delta_start(ws, [*sent, reply, new_user]), (3, "hit"))
+        self.assertEqual(self.warm.match_delta_start(ws, sent)[1], "no-new-messages")  # retry of the same request
+        edited = [{"role": "system", "content": "S2"}, sent[1], reply, new_user]
+        self.assertEqual(self.warm.match_delta_start(ws, edited)[1], "history-changed@0")
+        other_reply = {"role": "assistant", "content": "A different model said this"}
+        self.assertEqual(self.warm.match_delta_start(ws, [*sent, other_reply, new_user])[1], "reply-differs")
+        self.assertEqual(
+            self.warm.match_delta_start(ws, [*sent, reply, new_user, {"role": "assistant", "content": "x"}, new_user])[1],
+            "foreign-assistant",
+        )
+
+
+class _MultiTurnACP:
+    """Fake ``agy acp`` serving many ``session/prompt`` turns on one process; replies come from a list."""
+
+    def __init__(self, replies, *, usage=None):
+        self.replies = list(replies)
+        self.prompts: list[str] = []
+        self.methods: list[str] = []
+        self.usage = usage or {"inputTokens": 100, "outputTokens": 5, "cachedReadTokens": 90}
+        self.proc = _FakeACPProcess(self._handle)
+
+    def _handle(self, msg, emit, proc):
+        method = msg["method"]
+        self.methods.append(method)
+        req_id = msg["id"]
+        if method == "initialize":
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+        elif method == "session/new":
+            emit({"jsonrpc": "2.0", "id": req_id, "result": _sample_session_payload()})
+        elif method == "session/prompt":
+            self.prompts.append(msg["params"]["prompt"][0]["text"])
+            text = self.replies.pop(0)
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-123", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": self.usage}})
+        else:
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": _sample_session_payload()["configOptions"]}})
+
+
+class WarmSessionProtocolTests(unittest.TestCase):
+    """Warm reuse across calls and client instances, with a fake multi-turn ACP server."""
+
+    @classmethod
+    def setUpClass(cls):
+        _load_plugin_package()
+        from antigravity_acp import warm
+        from antigravity_acp.client import AntigravityACPClient
+
+        cls.AntigravityACPClient = AntigravityACPClient
+        cls.warm = warm
+
+    def setUp(self):
+        self.AntigravityACPClient.clear_caches()
+
+    def tearDown(self):
+        self.AntigravityACPClient.clear_caches()
+
+    def _client(self, proc):
+        client = self.AntigravityACPClient(command="agy", args=["acp", "--stdio"], acp_cwd="/tmp")
+        spawn = mock.patch.object(client, "_spawn", return_value=proc) if proc is not None else mock.patch.object(
+            client, "_spawn", side_effect=AssertionError("unexpected spawn"))
+        spawn.start()
+        self.addCleanup(spawn.stop)
+        return client
+
+    def test_second_turn_reuses_process_and_sends_only_new_messages(self):
+        fake = _MultiTurnACP(["Hello!", "Second answer"])
+        history = [
+            {"role": "system", "content": "SYSTEM_CANARY rules"},
+            {"role": "user", "content": "hi"},
+        ]
+        first = self._client(fake.proc).chat.completions.create(model="gemini-4-neon", messages=history)
+        self.assertEqual(first.choices[0].message.content, "Hello!")
+        self.assertFalse(fake.proc.terminated)
+        self.assertEqual(self.warm.POOL.idle_count(), 1)
+
+        history += [{"role": "assistant", "content": "Hello!"}, {"role": "user", "content": "NEW_QUESTION"}]
+        second_client = self._client(None)  # a new per-request client; must not spawn
+        with self.assertLogs("antigravity_acp.client", level="INFO") as logs:
+            second = second_client.chat.completions.create(model="gemini-4-neon", messages=history)
+        self.assertEqual(second.choices[0].message.content, "Second answer")
+        self.assertEqual(fake.methods.count("initialize"), 1)
+        self.assertEqual(fake.methods.count("session/new"), 1)
+        self.assertEqual(fake.methods.count("session/prompt"), 2)
+        self.assertIn("SYSTEM_CANARY", fake.prompts[0])
+        delta = fake.prompts[1]
+        self.assertTrue(delta.startswith("New messages since your last reply:"))
+        self.assertIn("NEW_QUESTION", delta)
+        self.assertNotIn("SYSTEM_CANARY", delta)
+        self.assertNotIn("Hello!", delta)
+        self.assertEqual(second.usage.prompt_tokens_details.cached_tokens, 90)
+        self.assertTrue(any("warm=hit(turn=2)" in line for line in logs.output))
+
+    def test_tool_loop_sends_tool_results_as_delta(self):
+        call = '<tool_call>{"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}</tool_call>'
+        fake = _MultiTurnACP([call, "Done listing"])
+        history = [{"role": "user", "content": "list files"}]
+        first = self._client(fake.proc).chat.completions.create(model="gemini-4-neon", messages=history)
+        tool_calls = first.choices[0].message.tool_calls
+        self.assertEqual(tool_calls[0].function.name, "ls")
+        history += [
+            {"role": "assistant", "content": first.choices[0].message.content or "", "tool_calls": [
+                {"id": tool_calls[0].id, "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": tool_calls[0].id, "name": "ls", "content": "TOOL_OUTPUT_CANARY"},
+        ]
+        second = self._client(None).chat.completions.create(model="gemini-4-neon", messages=history)
+        self.assertEqual(second.choices[0].message.content, "Done listing")
+        self.assertIn("TOOL_OUTPUT_CANARY", fake.prompts[1])
+        self.assertIn("Tool:", fake.prompts[1])
+
+    def test_changed_history_or_model_goes_cold(self):
+        fake1 = _MultiTurnACP(["one"])
+        history = [{"role": "user", "content": "hi"}]
+        self._client(fake1.proc).chat.completions.create(model="gemini-4-neon", messages=history)
+
+        fake2 = _MultiTurnACP(["two"])
+        compressed = [{"role": "user", "content": "SUMMARY of earlier chat"}, {"role": "assistant", "content": "one"},
+                      {"role": "user", "content": "more"}]
+        self._client(fake2.proc).chat.completions.create(model="gemini-4-neon", messages=compressed)
+        self.assertEqual(fake2.methods.count("session/new"), 1)
+        self.assertIn("SUMMARY", fake2.prompts[0])
+
+        fake3 = _MultiTurnACP(["three"])
+        continued = [*history, {"role": "assistant", "content": "one"}, {"role": "user", "content": "more"}]
+        self._client(fake3.proc).chat.completions.create(model="gemini-3.8-flash", messages=continued)
+        self.assertEqual(fake3.methods.count("session/new"), 1)  # different model -> different warm key
+        self.assertLessEqual(self.warm.POOL.idle_count(), 2)
+
+    def test_disabled_capacity_and_eviction(self):
+        import os
+
+        with mock.patch.dict(os.environ, {"HERMES_ANTIGRAVITY_ACP_WARM_SESSIONS": "0"}):
+            fake = _MultiTurnACP(["x"])
+            self._client(fake.proc).chat.completions.create(model="gemini-4-neon", messages=[{"role": "user", "content": "a"}])
+            self.assertTrue(fake.proc.terminated)
+            self.assertEqual(self.warm.POOL.idle_count(), 0)
+
+        with mock.patch.dict(os.environ, {"HERMES_ANTIGRAVITY_ACP_WARM_SESSIONS": "1"}):
+            fake_a = _MultiTurnACP(["a"])
+            self._client(fake_a.proc).chat.completions.create(model="gemini-4-neon", messages=[{"role": "user", "content": "a"}])
+            fake_b = _MultiTurnACP(["b"])
+            self._client(fake_b.proc).chat.completions.create(model="gemini-4-neon", messages=[{"role": "user", "content": "b"}])
+            self.assertTrue(fake_a.proc.terminated)
+            self.assertFalse(fake_b.proc.terminated)
+            self.assertEqual(self.warm.POOL.idle_count(), 1)
+
+    def test_client_close_keeps_parked_session_and_errors_discard_it(self):
+        fake = _MultiTurnACP(["Hello!", "\u26a0 RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."])
+        fake_usage_none = fake
+        client = self._client(fake.proc)
+        history = [{"role": "user", "content": "hi"}]
+        client.chat.completions.create(model="gemini-4-neon", messages=history)
+        client.close()
+        self.assertFalse(fake.proc.terminated)
+        self.assertEqual(self.warm.POOL.idle_count(), 1)
+
+        fake_usage_none.usage = None  # agy's error-as-reply carries no usage
+        from antigravity_acp.client import AntigravityACPError
+
+        history += [{"role": "assistant", "content": "Hello!"}, {"role": "user", "content": "again"}]
+        with self.assertLogs("antigravity_acp.client", level="WARNING"):
+            with self.assertRaises(AntigravityACPError):
+                self._client(None).chat.completions.create(model="gemini-4-neon", messages=history)
+        self.assertTrue(fake.proc.terminated)
+        self.assertEqual(self.warm.POOL.idle_count(), 0)
+
+
 class ClientProtocolTests(unittest.TestCase):
     """Mocked ACP protocol tests for ``AntigravityACPClient``."""
 

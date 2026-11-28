@@ -30,7 +30,7 @@ Copy the plugin runtime files into your Hermes user plugins directory:
 
 ```bash
 mkdir -p ~/.hermes/plugins/model-providers/antigravity-acp
-cp __init__.py catalog.py client.py profile.py quota.py plugin.yaml README.md \
+cp __init__.py catalog.py client.py profile.py quota.py warm.py plugin.yaml README.md \
   ~/.hermes/plugins/model-providers/antigravity-acp/
 ```
 
@@ -70,6 +70,23 @@ history that does not fit spills into `systemPrompt.append`, with a warning in t
 - `HERMES_ANTIGRAVITY_ACP_SYSTEM_PROMPT_MODE=append` restores the old routing (everything via `systemPrompt.append`).
 - If the system context alone exceeds ~120 KB it also goes via `systemPrompt.append`; lower Hermes's
   `memory_char_limit` to avoid that.
+
+## Warm session reuse
+
+After a reply, the plugin keeps that `agy acp` process and ACP session alive in a small idle pool instead of
+killing it. When the next Hermes request is exactly the history that session already holds, followed by `agy`'s own
+reply and only new tool results / user messages, just those new messages are sent to the parked session
+(`New messages since your last reply: ...`). That skips process start-up and `session/new`, and lets the backend
+serve the earlier context from cache (`cachedReadTokens`).
+
+Anything else takes the normal cold path with the full history: edited or compressed history, a retried request,
+a reply produced by a fallback model, or a different model / reasoning effort / tool list / cwd. The trace line's
+`warm=` field shows `hit(turn=N)` or the miss reason (`miss:history-changed@3`, `miss:reply-differs`, ...).
+
+- `HERMES_ANTIGRAVITY_ACP_WARM_SESSIONS` (default `2`): idle sessions kept, least recently used evicted first; `0` disables reuse.
+- `HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS` (default `900`): idle sessions older than this are closed.
+
+Each parked session is one idle `agy` process, so budget its memory on small VPSes.
 
 ## Quota / `429 RESOURCE_EXHAUSTED` handling
 
