@@ -92,6 +92,18 @@ _ROLE_LABELS = {
     "context": "Context",
 }
 _PROMPT_FOOTER = "Continue the conversation from the latest user request."
+_SYSTEM_PROMPT_HEADER = "System instructions:"
+# agy acp 1.5.x answers some instruction-style text sent via _meta.antigravity.systemPrompt.append with a bogus
+# "RESOURCE_EXHAUSTED (code 429)" after ~150 s of internal retries, on every model, while the same text in the
+# session/prompt user turn works. So the default ("prompt") sends system/tool context in the prompt and only spills
+# what does not fit under _MAX_PROMPT_BYTES into systemPrompt.append; "append" restores the v1.0.1 routing.
+SYSTEM_PROMPT_MODE_ENV_VAR = "HERMES_ANTIGRAVITY_ACP_SYSTEM_PROMPT_MODE"
+_SYSTEM_IN_PROMPT_MAX_SHARE = 0.75
+
+
+def _system_prompt_mode() -> str:
+    mode = os.environ.get(SYSTEM_PROMPT_MODE_ENV_VAR, "").strip().lower()
+    return "append" if mode == "append" else "prompt"
 _MAX_ERROR_DATA_CHARS = 2000
 # ``agy acp`` reports upstream failures it gave up retrying as a plain reply, e.g.
 # "⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."
@@ -276,11 +288,19 @@ class AntigravityACPClient(ACPClient):
         if not isinstance(trace, dict) or not isinstance(pid, int):
             return
         env: dict[str, str] | None = None
-        try:
-            with open(f"/proc/{pid}/environ", "rb") as fh:
-                raw = fh.read().decode("utf-8", errors="replace")
+        # Right after spawn the child may not have exec'd yet: /proc/<pid>/environ reads empty. Retry briefly.
+        for _ in range(20):
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as fh:
+                    raw = fh.read().decode("utf-8", errors="replace")
+            except OSError:
+                env = None
+                break
             env = dict(item.split("=", 1) for item in raw.split("\0") if "=" in item)
-        except OSError:
+            if env:
+                break
+            time.sleep(0.025)
+        if not env:
             env = None
         source = env if env is not None else dict(os.environ)
         trace["child"] = {
@@ -454,8 +474,13 @@ class AntigravityACPClient(ACPClient):
         tool_choice: Any = None,
         *,
         max_prompt_bytes: int = _MAX_PROMPT_BYTES,
+        system_in_prompt: bool | None = None,
     ) -> tuple[str, str]:
-        """Split system/memory/tools + older history into ``systemPrompt.append`` and keep ``session/prompt`` bounded."""
+        """Return ``(systemPrompt.append text, session/prompt text)`` with the prompt kept under ``max_prompt_bytes``.
+
+        ``system_in_prompt`` (default: the ``HERMES_ANTIGRAVITY_ACP_SYSTEM_PROMPT_MODE`` setting, "prompt") puts the
+        system/memory/tool context at the top of the prompt; only overflow history spills into ``systemPrompt.append``.
+        """
         system_sections: list[str] = [*_PROMPT_PREAMBLE, *cls._render_tool_sections(tools, tool_choice)]
         transcript_entries: list[str] = []
 
@@ -470,6 +495,41 @@ class AntigravityACPClient(ACPClient):
             else:
                 transcript_entries.append(rendered)
 
+        if system_in_prompt is None:
+            system_in_prompt = _system_prompt_mode() == "prompt"
+        if system_in_prompt:
+            system_text = "\n\n".join(s.strip() for s in system_sections if s and s.strip())
+            system_block = f"{_SYSTEM_PROMPT_HEADER}\n\n{system_text}" if system_text else ""
+            system_bytes = len(system_block.encode("utf-8")) + 2
+            if system_bytes <= max_prompt_bytes * _SYSTEM_IN_PROMPT_MAX_SHARE:
+                overflow_append, rest_prompt = cls._split_transcript(
+                    [], transcript_entries, max_prompt_bytes=max_prompt_bytes - system_bytes
+                )
+                if overflow_append:
+                    logger.warning(
+                        "Antigravity ACP: %d bytes of older history exceed the prompt budget and go via "
+                        "systemPrompt.append, which agy may reject with a bogus 429.",
+                        len(overflow_append.encode("utf-8")),
+                    )
+                prompt = f"{system_block}\n\n{rest_prompt}" if system_block else rest_prompt
+                return overflow_append, prompt
+            logger.warning(
+                "Antigravity ACP: system context is %d bytes (prompt budget %d); sending it via systemPrompt.append, "
+                "which agy may reject with a bogus 429. Lower memory_char_limit to keep it in the prompt.",
+                system_bytes,
+                max_prompt_bytes,
+            )
+        return cls._split_transcript(system_sections, transcript_entries, max_prompt_bytes=max_prompt_bytes)
+
+    @staticmethod
+    def _split_transcript(
+        system_sections: list[str],
+        transcript_entries: list[str],
+        *,
+        max_prompt_bytes: int,
+    ) -> tuple[str, str]:
+        """Keep the newest transcript entries in the prompt; append older ones to ``system_sections``."""
+        system_sections = list(system_sections)
         if not transcript_entries:
             system_append = "\n\n".join(s.strip() for s in system_sections if s and s.strip())
             return system_append, _PROMPT_FOOTER

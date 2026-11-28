@@ -829,7 +829,10 @@ class ClientProtocolTests(unittest.TestCase):
             {"role": "user", "content": "Switch model to gemini-4-hydrogen"},
         ]
 
-        completion = client.chat.completions.create(model="gemini-4-neon", messages=messages, tools=tools)
+        import os
+
+        with mock.patch.dict(os.environ, {"HERMES_ANTIGRAVITY_ACP_SYSTEM_PROMPT_MODE": "append"}):
+            completion = client.chat.completions.create(model="gemini-4-neon", messages=messages, tools=tools)
         self.assertEqual(completion.choices[0].message.content, "OK")
         self.assertEqual(len(captured_session_params), 1)
         sys_append = captured_session_params[0]["_meta"]["antigravity"]["systemPrompt"]["append"]
@@ -950,6 +953,75 @@ class ClientProtocolTests(unittest.TestCase):
         sys_append = captured_session_params[0]["_meta"]["antigravity"]["systemPrompt"]["append"]
         self.assertIn("HEAD_MARKER", sys_append)
 
+    def _capture_handler(self, captured_session_params: list, captured_prompt_params: list):
+        session_payload = _sample_session_payload()
+
+        def handler(msg, emit, proc):
+            method = msg["method"]
+            req_id = msg["id"]
+            if method == "initialize":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}},
+                }})
+            elif method == "session/new":
+                captured_session_params.append(msg["params"])
+                emit({"jsonrpc": "2.0", "id": req_id, "result": session_payload})
+            elif method == "session/prompt":
+                captured_prompt_params.append(msg["params"])
+                emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-123", "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"}}}})
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 1, "outputTokens": 1}}})
+            else:
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": session_payload["configOptions"]}})
+
+        return handler
+
+    def test_default_mode_sends_system_and_tools_in_prompt_not_meta(self):
+        sessions: list[dict] = []
+        prompts: list[dict] = []
+        client = self._make_client_with_fake_proc(_FakeACPProcess(self._capture_handler(sessions, prompts)))
+        tools = [{"type": "function", "function": {"name": "set_model", "description": "d", "parameters": {}}}]
+        client.chat.completions.create(
+            model="gemini-4-neon",
+            messages=[
+                {"role": "system", "content": "# Finishing the job\nKeep working until you have exercised the code."},
+                {"role": "user", "content": "USER_CANARY"},
+            ],
+            tools=tools,
+        )
+        self.assertNotIn("_meta", sessions[0])
+        prompt_text = prompts[0]["prompt"][0]["text"]
+        self.assertTrue(prompt_text.startswith("System instructions:"))
+        self.assertIn("# Finishing the job", prompt_text)
+        self.assertIn("set_model", prompt_text)
+        self.assertIn("<tool_call>", prompt_text)
+        self.assertLess(prompt_text.index("set_model"), prompt_text.index("USER_CANARY"))
+        self.assertTrue(prompt_text.rstrip().endswith("Continue the conversation from the latest user request."))
+
+    def test_default_mode_spills_only_old_history_to_meta(self):
+        sessions: list[dict] = []
+        prompts: list[dict] = []
+        client = self._make_client_with_fake_proc(_FakeACPProcess(self._capture_handler(sessions, prompts)))
+        with self.assertLogs("antigravity_acp.client", level="WARNING") as logs:
+            client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[
+                    {"role": "system", "content": "SYS_RULES " + ("s" * 20_000)},
+                    {"role": "user", "content": "OLD_TURN " + ("o" * 150_000)},
+                    {"role": "user", "content": "LATEST_CANARY"},
+                ],
+            )
+        self.assertTrue(any("older history" in line for line in logs.output))
+        prompt_text = prompts[0]["prompt"][0]["text"]
+        self.assertLessEqual(len(prompt_text.encode("utf-8")), 160_000)
+        self.assertIn("SYS_RULES", prompt_text)
+        self.assertIn("LATEST_CANARY", prompt_text)
+        self.assertNotIn("OLD_TURN", prompt_text)
+        sys_append = sessions[0]["_meta"]["antigravity"]["systemPrompt"]["append"]
+        self.assertIn("OLD_TURN", sys_append)
+        self.assertNotIn("SYS_RULES", sys_append)
+
     def test_assistant_tool_calls_and_tool_results_are_rendered(self):
         messages = [
             {"role": "system", "content": "System rules"},
@@ -967,7 +1039,9 @@ class ClientProtocolTests(unittest.TestCase):
             {"role": "tool", "name": "read_file", "tool_call_id": "call_abc", "content": "print(123)"},
             {"role": "user", "content": "Summarize"},
         ]
-        sys_append, user_prompt = self.AntigravityACPClient._split_prompt_payload(messages, tools=None, tool_choice=None)
+        sys_append, user_prompt = self.AntigravityACPClient._split_prompt_payload(
+            messages, tools=None, tool_choice=None, system_in_prompt=False
+        )
         self.assertIn("System rules", sys_append)
         self.assertIn("<tool_call>", user_prompt)
         self.assertIn("read_file", user_prompt)

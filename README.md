@@ -59,6 +59,18 @@ In chat:
 - Use `/reasoning` to adjust `thought_level` (`low`, `medium`, `high`, `xhigh` depending on the selected model).
 - Use `/usage` to view your Antigravity subscription tier and process-local session token usage (`input`, `output`, `cached`, `thought`).
 
+## How Hermes context reaches `agy`
+
+`agy acp` 1.5.x answers some instruction-style text sent via `_meta.antigravity.systemPrompt.append`
+with a bogus `⚠ RESOURCE_EXHAUSTED (code 429)` after ~150 s, on every model, while the same text in the
+user prompt works. So by default the plugin puts Hermes's system prompt, memory and tool schemas at the
+top of the `session/prompt` text (kept under ~160 KB, below `agy`'s ~192 KB prompt truncation). Only
+history that does not fit spills into `systemPrompt.append`, with a warning in the log.
+
+- `HERMES_ANTIGRAVITY_ACP_SYSTEM_PROMPT_MODE=append` restores the old routing (everything via `systemPrompt.append`).
+- If the system context alone exceeds ~120 KB it also goes via `systemPrompt.append`; lower Hermes's
+  `memory_char_limit` to avoid that.
+
 ## Quota / `429 RESOURCE_EXHAUSTED` handling
 
 `agy acp` forwards Google quota failures as JSON-RPC errors. The plugin parses the `google.rpc` details
