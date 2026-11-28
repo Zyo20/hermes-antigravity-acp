@@ -10,7 +10,7 @@ import queue
 import subprocess
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -53,7 +53,11 @@ _CALL_STATE_ATTRS = (
     "system_append",
     "user_prompt",
     "system_prompt_attached",
+    "trace",
 )
+_TRACE_MAX_TOOLS = 12
+_TRACE_PREVIEW_CHARS = 200
+_SLOW_CALL_SECONDS = 60.0
 # agy acp truncates session/prompt user text around ~192 KB; keep prompt payloads comfortably below it
 # and pass system/memory/tool context (plus overflow history) via _meta.antigravity.systemPrompt.append.
 _MAX_PROMPT_BYTES = 160_000
@@ -558,6 +562,7 @@ class AntigravityACPClient(ACPClient):
             reasoning_parts: list[str] | None = None,
         ) -> Any:
             request_id = next(request_ids)
+            started = time.monotonic()
             try:
                 proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n")
                 proc.stdin.flush()
@@ -582,6 +587,7 @@ class AntigravityACPClient(ACPClient):
                     allow_file_requests=allow_file_requests,
                 ) or msg.get("id") != request_id:
                     continue
+                self._trace_timing(method, time.monotonic() - started, error="error" in msg)
                 if "error" in msg:
                     err = msg.get("error") or {}
                     raise AntigravityACPError(self._request_error(method, err), method=method, error=err)
@@ -632,6 +638,20 @@ class AntigravityACPClient(ACPClient):
                 cls._context_sizes[model_key] = size
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
+        trace = self._new_trace(model)
+        self._call_state.trace = trace
+        error: BaseException | None = None
+        text = ""
+        try:
+            text, reasoning = self._run_prompt_inner(prompt_text, timeout_seconds=timeout_seconds, model=model)
+            return text, reasoning
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            self._log_trace(trace, text=text, error=error)
+
+    def _run_prompt_inner(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
         requested_model = strip_provider_prefix(model or "")
         system_append = getattr(self._call_state, "system_append", None)
         user_prompt = getattr(self._call_state, "user_prompt", None)
@@ -713,6 +733,17 @@ class AntigravityACPClient(ACPClient):
                 reasoning_parts=reasoning_parts,
             )
 
+            trace = getattr(self._call_state, "trace", None)
+            if isinstance(trace, dict):
+                trace["system_append_bytes"] = len((system_append or "").encode("utf-8"))
+                trace["prompt_bytes"] = len((effective_prompt or "").encode("utf-8"))
+                trace["images"] = len(image_blocks)
+                trace["system_attached"] = bool(getattr(self._call_state, "system_prompt_attached", False))
+                trace["active_model"] = base_model or requested_model or catalog.get("current_model")
+                if isinstance(prompt_result, dict):
+                    trace["stop_reason"] = prompt_result.get("stopReason")
+                    trace["usage"] = prompt_result.get("usage")
+
             usage = prompt_result.get("usage") if isinstance(prompt_result, dict) else None
             if isinstance(usage, dict):
                 self._call_state.usage = usage
@@ -732,6 +763,7 @@ class AntigravityACPClient(ACPClient):
         reasoning_parts: list[str] | None,
         allow_file_requests: bool = True,
     ) -> bool:
+        self._trace_server_message(msg)
         if msg.get("method") == "session/update":
             params = msg.get("params")
             update = params.get("update") if isinstance(params, dict) else None
@@ -748,6 +780,81 @@ class AntigravityACPClient(ACPClient):
             reasoning_parts=reasoning_parts,
             allow_file_requests=allow_file_requests,
         )
+
+    def _new_trace(self, model: str | None) -> dict[str, Any]:
+        return {
+            "started": time.monotonic(),
+            "model": model,
+            "cwd": self._acp_cwd,
+            "timings": [],
+            "updates": Counter(),
+            "tools": [],
+            "permissions": [],
+            "client_requests": Counter(),
+            "first_text_at": None,
+        }
+
+    def _trace_timing(self, method: str, seconds: float, *, error: bool) -> None:
+        trace = getattr(self._call_state, "trace", None)
+        if isinstance(trace, dict):
+            trace["timings"].append(f"{method}={seconds:.1f}s{'!' if error else ''}")
+
+    def _trace_server_message(self, msg: dict[str, Any]) -> None:
+        trace = getattr(self._call_state, "trace", None)
+        method = msg.get("method")
+        if not isinstance(trace, dict) or not isinstance(method, str):
+            return
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        if method == "session/update":
+            update = params.get("update") if isinstance(params.get("update"), dict) else {}
+            kind = str(update.get("sessionUpdate") or "?")
+            trace["updates"][kind] += 1
+            if kind == "agent_message_chunk" and trace["first_text_at"] is None:
+                trace["first_text_at"] = time.monotonic() - trace["started"]
+            if kind == "tool_call" and len(trace["tools"]) < _TRACE_MAX_TOOLS:
+                title = str(update.get("title") or update.get("kind") or "?")[:80]
+                trace["tools"].append(f"{title}[{update.get('status') or '?'}]")
+            return
+        if method == "session/request_permission":
+            tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+            if len(trace["permissions"]) < _TRACE_MAX_TOOLS:
+                trace["permissions"].append(str(tool_call.get("title") or tool_call.get("kind") or "?")[:80])
+            else:
+                trace["permissions"].append("...")
+            return
+        if "id" in msg:
+            trace["client_requests"][method] += 1
+
+    def _log_trace(self, trace: dict[str, Any], *, text: str, error: BaseException | None) -> None:
+        """One line per ACP call: timings, update kinds, agy-internal tool use and the reply preview."""
+        elapsed = time.monotonic() - trace["started"]
+        preview = " ".join(str(text or "").split())[:_TRACE_PREVIEW_CHARS]
+        usage = trace.get("usage") if isinstance(trace.get("usage"), dict) else {}
+        first_text = trace.get("first_text_at")
+        fields = [
+            f"model={trace.get('active_model') or trace.get('model')}",
+            f"elapsed={elapsed:.1f}s",
+            f"first_text={'%.1fs' % first_text if isinstance(first_text, float) else 'none'}",
+            f"stop={trace.get('stop_reason')}",
+            f"usage(in={usage.get('inputTokens')},out={usage.get('outputTokens')},cached={usage.get('cachedReadTokens')})",
+            f"sys_append={trace.get('system_append_bytes')}B(attached={trace.get('system_attached')})",
+            f"prompt={trace.get('prompt_bytes')}B",
+            f"images={trace.get('images')}",
+            f"cwd={trace.get('cwd')}",
+            "rpc=[" + ",".join(trace["timings"]) + "]",
+            "updates={" + ",".join(f"{k}:{v}" for k, v in sorted(trace["updates"].items())) + "}",
+        ]
+        if trace["tools"]:
+            fields.append("agy_tools=[" + "; ".join(trace["tools"]) + "]")
+        if trace["permissions"]:
+            fields.append(f"permissions_denied={len(trace['permissions'])}[" + "; ".join(trace["permissions"]) + "]")
+        if trace["client_requests"]:
+            fields.append("client_requests={" + ",".join(f"{k}:{v}" for k, v in sorted(trace["client_requests"].items())) + "}")
+        if error is not None:
+            fields.append(f"error={type(error).__name__}: {str(error)[:300]}")
+        fields.append(f"reply={len(text or '')}ch {preview!r}")
+        slow = elapsed >= _SLOW_CALL_SECONDS or error is not None or not text or bool(trace["permissions"])
+        logger.log(logging.WARNING if slow else logging.INFO, "%s call: %s", self.label, " ".join(fields))
 
     def probe_session(self, *, timeout_seconds: float = 15.0) -> dict[str, Any]:
         """Start a short-lived discovery session, cache its parsed catalog, and return it."""
