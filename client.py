@@ -6,8 +6,10 @@ import contextlib
 import errno
 import json
 import logging
+import os
 import queue
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -59,6 +61,9 @@ _CALL_STATE_ATTRS = (
 _TRACE_MAX_TOOLS = 12
 _TRACE_PREVIEW_CHARS = 200
 _SLOW_CALL_SECONDS = 60.0
+# Env var names (never values) worth reporting: they can switch agy from the Google login to an API key/Vertex.
+_AUTH_ENV_RE = re.compile(r"^(GEMINI|GOOGLE|GCLOUD|CLOUDSDK|VERTEX|ANTIGRAVITY|AGY)[A-Z0-9_]*$")
+DUMP_DIR_ENV_VAR = "HERMES_ANTIGRAVITY_ACP_DUMP_DIR"
 # agy acp truncates session/prompt user text around ~192 KB; keep prompt payloads comfortably below it
 # and pass system/memory/tool context (plus overflow history) via _meta.antigravity.systemPrompt.append.
 _MAX_PROMPT_BYTES = 160_000
@@ -261,7 +266,30 @@ class AntigravityACPClient(ACPClient):
         if self._cancelled.is_set():
             self._release_process(proc)
             raise RuntimeError("Antigravity ACP request cancelled.")
+        self._trace_child(proc)
         return proc
+
+    def _trace_child(self, proc: Any) -> None:
+        """Record the child's pid, HOME, resolved command and auth-related env var *names* in the trace."""
+        trace = getattr(self._call_state, "trace", None)
+        pid = getattr(proc, "pid", None)
+        if not isinstance(trace, dict) or not isinstance(pid, int):
+            return
+        env: dict[str, str] | None = None
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as fh:
+                raw = fh.read().decode("utf-8", errors="replace")
+            env = dict(item.split("=", 1) for item in raw.split("\0") if "=" in item)
+        except OSError:
+            env = None
+        source = env if env is not None else dict(os.environ)
+        trace["child"] = {
+            "pid": pid,
+            "env_source": "proc" if env is not None else "parent",
+            "home": source.get("HOME"),
+            "cmd": shutil.which(self._acp_command, path=source.get("PATH")) or self._acp_command,
+            "auth_env": sorted(name for name in source if _AUTH_ENV_RE.match(name)),
+        }
 
     @staticmethod
     def _extract_image_blocks(messages: list[dict[str, Any]] | None) -> list[dict[str, str]]:
@@ -774,6 +802,7 @@ class AntigravityACPClient(ACPClient):
             self._record_context_size(model_key, getattr(self._call_state, "context_size", None))
             reply_text = "".join(text_parts)
             if not isinstance(usage, dict) and (reply_error := _agy_error_from_reply(reply_text)) is not None:
+                self._dump_failed_request(system_append, effective_prompt)
                 raise AntigravityACPError(
                     self._request_error("session/prompt", reply_error),
                     method="session/prompt",
@@ -809,6 +838,22 @@ class AntigravityACPClient(ACPClient):
             reasoning_parts=reasoning_parts,
             allow_file_requests=allow_file_requests,
         )
+
+    def _dump_failed_request(self, system_append: str | None, prompt: str | None) -> None:
+        """Opt-in (``HERMES_ANTIGRAVITY_ACP_DUMP_DIR``): save the failing request so it can be replayed by hand."""
+        target = os.environ.get(DUMP_DIR_ENV_VAR, "").strip()
+        if not target:
+            return
+        try:
+            os.makedirs(target, mode=0o700, exist_ok=True)
+            for name, content in (("last-error-system-append.txt", system_append), ("last-error-prompt.txt", prompt)):
+                path = os.path.join(target, name)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content or "")
+                os.chmod(path, 0o600)
+            logger.warning("%s saved the failing request to %s", self.label, target)
+        except OSError as exc:
+            logger.warning("%s could not save the failing request to %s: %s", self.label, target, exc)
 
     def _new_trace(self, model: str | None) -> dict[str, Any]:
         return {
@@ -873,6 +918,12 @@ class AntigravityACPClient(ACPClient):
             "rpc=[" + ",".join(trace["timings"]) + "]",
             "updates={" + ",".join(f"{k}:{v}" for k, v in sorted(trace["updates"].items())) + "}",
         ]
+        child = trace.get("child")
+        if isinstance(child, dict):
+            fields.append(
+                f"child(pid={child.get('pid')},HOME={child.get('home')},cmd={child.get('cmd')},"
+                f"auth_env=[{','.join(child.get('auth_env') or [])}],env={child.get('env_source')})"
+            )
         if trace["tools"]:
             fields.append("agy_tools=[" + "; ".join(trace["tools"]) + "]")
         if trace["permissions"]:

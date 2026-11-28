@@ -653,6 +653,7 @@ class ClientProtocolTests(unittest.TestCase):
                 model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=10
             )
         line = next(rec for rec in logs.output if "Antigravity ACP call:" in rec)
+        self.assertNotIn("child(", line)  # fake process has no pid
         self.assertIn("agy_tools=[run_command: ls ~[pending]]", line)
         self.assertIn("permissions_denied=1[run_command: ls ~]", line)
         self.assertIn("stop=end_turn", line)
@@ -732,6 +733,32 @@ class ClientProtocolTests(unittest.TestCase):
             model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=10
         )
         self.assertIn("slow down", result2.choices[0].message.content)
+
+    def test_trace_child_reports_env_names_not_values(self):
+        import os
+        import subprocess
+        import tempfile
+
+        client = self.AntigravityACPClient(command="sleep", args=["5"])
+        client._call_state.trace = client._new_trace("m")
+        env = {**os.environ, "ANTIGRAVITY_PROBE_FLAG": "secret-value", "HOME": "/tmp/fakehome"}
+        proc = subprocess.Popen(["sleep", "5"], env=env)
+        try:
+            client._trace_child(proc)
+        finally:
+            proc.kill()
+            proc.wait()
+        child = client._call_state.trace["child"]
+        self.assertIn("ANTIGRAVITY_PROBE_FLAG", child["auth_env"])
+        self.assertEqual(child["home"], "/tmp/fakehome")
+        self.assertNotIn("secret-value", json.dumps(child))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"HERMES_ANTIGRAVITY_ACP_DUMP_DIR": tmp}):
+                with self.assertLogs("antigravity_acp.client", level="WARNING"):
+                    client._dump_failed_request("SYS", "PROMPT")
+            with open(os.path.join(tmp, "last-error-system-append.txt"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "SYS")
 
     def test_request_error_truncates_large_data(self):
         client = self.AntigravityACPClient(command="agy", args=["acp", "--stdio"])

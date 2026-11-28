@@ -1,6 +1,6 @@
 name: antigravity-acp
 kind: model-provider
-version: 1.0.5
+version: 1.0.6
 description: Google Antigravity subscription models and account usage via the official agy ACP stdio server
 author: Hermes Community
 requires_hermes: ">=0.21.0"
