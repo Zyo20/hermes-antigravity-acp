@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import json
 import logging
+import queue
+import subprocess
 import threading
 import time
+from collections import deque
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -35,7 +42,72 @@ _AUTH_STDERR_MARKERS = (
     "oauth",
 )
 _SUBCOMMAND_STDERR_MARKERS = ("unknown command", "unknown subcommand")
-_CALL_STATE_ATTRS = ("requested_effort", "image_blocks", "usage", "context_size", "active_model")
+_CALL_STATE_ATTRS = (
+    "requested_effort",
+    "image_blocks",
+    "usage",
+    "context_size",
+    "active_model",
+    "system_append",
+    "user_prompt",
+    "system_prompt_attached",
+)
+# agy acp truncates session/prompt user text around ~192 KB; keep prompt payloads comfortably below it
+# and pass system/memory/tool context (plus overflow history) via _meta.antigravity.systemPrompt.append.
+_MAX_PROMPT_BYTES = 160_000
+_INITIALIZE_PARAMS = {
+    "protocolVersion": 1,
+    "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
+    "clientInfo": {"name": "hermes-agent", "title": "Hermes Agent", "version": "0.0.0"},
+}
+_PROMPT_PREAMBLE = (
+    "You are being used as the active ACP agent backend for Hermes.",
+    "Use ACP capabilities to complete tasks.",
+    "IMPORTANT: If you take an action with a tool, you MUST output tool calls using <tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape.",
+    "If no tool is needed, answer normally.",
+)
+_TOOL_CALL_CONTRACT = (
+    "Available tools (OpenAI function schema). "
+    "When using a tool, emit ONLY <tool_call>{...}</tool_call> with one JSON object "
+    "containing id/type/function{name,arguments}. arguments must be a JSON string."
+)
+_ROLE_LABELS = {
+    "system": "System",
+    "developer": "System",
+    "user": "User",
+    "assistant": "Assistant",
+    "tool": "Tool",
+    "context": "Context",
+}
+_PROMPT_FOOTER = "Continue the conversation from the latest user request."
+
+
+def _supports_system_prompt_append(init_result: Any) -> bool:
+    if not isinstance(init_result, dict):
+        return True
+    caps = init_result.get("agentCapabilities")
+    if not isinstance(caps, dict):
+        return True
+    meta = caps.get("_meta")
+    ag_meta = meta.get("antigravity") if isinstance(meta, dict) else None
+    sys_prompt = ag_meta.get("systemPrompt") if isinstance(ag_meta, dict) else None
+    return bool(isinstance(sys_prompt, dict) and sys_prompt.get("append"))
+
+
+def _split_utf8_tail(text: str, max_tail_bytes: int) -> tuple[str, str]:
+    """Split ``text`` into ``(head, tail)`` where ``tail`` fits within ``max_tail_bytes`` UTF-8 bytes."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_tail_bytes:
+        return "", text
+    if max_tail_bytes <= 0:
+        return text, ""
+    split_at = len(encoded) - max_tail_bytes
+    # Advance past any UTF-8 continuation bytes (0b10xxxxxx) to stay on a valid codepoint boundary.
+    while split_at < len(encoded) and (encoded[split_at] & 0xC0) == 0x80:
+        split_at += 1
+    head = encoded[:split_at].decode("utf-8", errors="ignore").rstrip()
+    tail = encoded[split_at:].decode("utf-8", errors="ignore").lstrip()
+    return head, tail
 
 
 def _empty_usage_totals() -> dict[str, int]:
@@ -211,6 +283,169 @@ class AntigravityACPClient(ACPClient):
             if hasattr(self._call_state, attr):
                 delattr(self._call_state, attr)
 
+    @staticmethod
+    def _render_message_content(content: Any) -> str:
+        if content is None:
+            return ""
+        if isinstance(content, dict):
+            if "text" in content:
+                return str(content.get("text") or "").strip()
+            inner = content.get("content")
+            return inner.strip() if isinstance(inner, str) else json.dumps(content, ensure_ascii=False)
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, str) and item.strip():
+                    parts.append(item.strip())
+                elif isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
+                    parts.append(item["text"].strip())
+            return "\n".join(parts).strip()
+        return str(content).strip()
+
+    @classmethod
+    def _render_message_entry(cls, message: dict[str, Any]) -> tuple[str, str]:
+        """Render one OpenAI-shaped message into ``(role, formatted_entry)``."""
+        role = str(message.get("role") or "unknown").strip().lower()
+        label = _ROLE_LABELS.get(role, "Context")
+        body_parts: list[str] = []
+
+        if role == "tool":
+            tool_name = str(message.get("name") or "").strip()
+            call_id = str(message.get("tool_call_id") or "").strip()
+            meta = [part for part in (f"name={tool_name}" if tool_name else "", f"id={call_id}" if call_id else "") if part]
+            if meta:
+                body_parts.append(f"[{', '.join(meta)}]")
+
+        text_content = cls._render_message_content(message.get("content"))
+        if text_content:
+            body_parts.append(text_content)
+
+        tool_calls = message.get("tool_calls")
+        if role == "assistant" and isinstance(tool_calls, list):
+            for call in tool_calls:
+                if isinstance(call, dict):
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    payload = {
+                        "id": call.get("id") or "",
+                        "type": call.get("type") or "function",
+                        "function": {
+                            "name": fn.get("name") or "",
+                            "arguments": fn.get("arguments") if isinstance(fn.get("arguments"), str) else json.dumps(fn.get("arguments") or {}, ensure_ascii=False),
+                        },
+                    }
+                    body_parts.append(f"<tool_call>{json.dumps(payload, ensure_ascii=False)}</tool_call>")
+
+        rendered = "\n".join(part for part in body_parts if part).strip()
+        if not rendered:
+            return role, ""
+        if role in ("system", "developer"):
+            return role, rendered
+        return role, f"{label}:\n{rendered}"
+
+    @staticmethod
+    def _render_tool_sections(tools: list[dict[str, Any]] | None, tool_choice: Any = None) -> list[str]:
+        specs: list[dict[str, Any]] = []
+        for tool in tools or ():
+            if not isinstance(tool, dict):
+                continue
+            fn = tool.get("function")
+            name = fn.get("name") if isinstance(fn, dict) else None
+            if not isinstance(name, str) or not name.strip():
+                continue
+            specs.append(
+                {
+                    "name": name.strip(),
+                    "description": fn.get("description", ""),
+                    "parameters": fn.get("parameters", {}),
+                }
+            )
+        sections: list[str] = []
+        if specs:
+            sections.append(_TOOL_CALL_CONTRACT + "\n" + json.dumps(specs, ensure_ascii=False))
+        if tool_choice is not None:
+            sections.append(f"Tool choice hint: {json.dumps(tool_choice, ensure_ascii=False)}")
+        return sections
+
+    @classmethod
+    def _split_prompt_payload(
+        cls,
+        messages: list[dict[str, Any]] | None,
+        tools: list[dict[str, Any]] | None,
+        tool_choice: Any = None,
+        *,
+        max_prompt_bytes: int = _MAX_PROMPT_BYTES,
+    ) -> tuple[str, str]:
+        """Split system/memory/tools + older history into ``systemPrompt.append`` and keep ``session/prompt`` bounded."""
+        system_sections: list[str] = [*_PROMPT_PREAMBLE, *cls._render_tool_sections(tools, tool_choice)]
+        transcript_entries: list[str] = []
+
+        for message in messages or ():
+            if not isinstance(message, dict):
+                continue
+            role, rendered = cls._render_message_entry(message)
+            if not rendered:
+                continue
+            if role in ("system", "developer"):
+                system_sections.append(rendered)
+            else:
+                transcript_entries.append(rendered)
+
+        if not transcript_entries:
+            system_append = "\n\n".join(s.strip() for s in system_sections if s and s.strip())
+            return system_append, _PROMPT_FOOTER
+
+        footer_bytes = len(("\n\n" + _PROMPT_FOOTER).encode("utf-8"))
+        header_overhead = len("Conversation transcript:\n\n".encode("utf-8"))
+        budget = max(1, max_prompt_bytes - footer_bytes - header_overhead)
+
+        kept_reversed: list[str] = []
+        used_bytes = 0
+        overflow_end = 0
+
+        for idx in range(len(transcript_entries) - 1, -1, -1):
+            entry = transcript_entries[idx]
+            sep_bytes = 2 if kept_reversed else 0
+            entry_bytes = len(entry.encode("utf-8"))
+            if used_bytes + sep_bytes + entry_bytes <= budget:
+                kept_reversed.append(entry)
+                used_bytes += sep_bytes + entry_bytes
+            else:
+                overflow_end = idx + 1
+                break
+
+        kept = list(reversed(kept_reversed))
+        overflow = transcript_entries[:overflow_end]
+
+        if overflow:
+            system_sections.append("Earlier conversation history:\n\n" + "\n\n".join(overflow))
+
+        if not kept:
+            latest = transcript_entries[-1]
+            prefix, _, body = latest.partition(":\n")
+            if body:
+                label_prefix = f"{prefix}:\n"
+                tail_budget = max(1, budget - len(label_prefix.encode("utf-8")))
+                head, tail = _split_utf8_tail(body, tail_budget)
+                if head:
+                    system_sections.append(
+                        f"Earlier portion of the latest {prefix.lower()} message (continued in prompt):\n\n{head}"
+                    )
+                kept = [f"{label_prefix}{tail}" if tail else label_prefix.rstrip()]
+            else:
+                head, tail = _split_utf8_tail(latest, budget)
+                if head:
+                    system_sections.append("Earlier portion of the latest message (continued in prompt):\n\n" + head)
+                kept = [tail] if tail else []
+
+        prompt_parts: list[str] = []
+        if kept:
+            prompt_parts.append("Conversation transcript:\n\n" + "\n\n".join(kept))
+        prompt_parts.append(_PROMPT_FOOTER)
+
+        system_append = "\n\n".join(s.strip() for s in system_sections if s and s.strip())
+        user_prompt = "\n\n".join(p.strip() for p in prompt_parts if p and p.strip())
+        return system_append, user_prompt
+
     def _create_chat_completion(
         self,
         *,
@@ -224,18 +459,22 @@ class AntigravityACPClient(ACPClient):
         extra_body: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> Any:
+        system_append, user_prompt = self._split_prompt_payload(messages, tools, tool_choice)
         self._call_state.requested_effort = self._extract_requested_effort(reasoning_effort, extra_body)
         self._call_state.image_blocks = self._extract_image_blocks(messages)
+        self._call_state.system_append = system_append
+        self._call_state.user_prompt = user_prompt
+        self._call_state.system_prompt_attached = True
         self._call_state.usage = None
         self._call_state.context_size = None
         self._call_state.active_model = model
         try:
             result = super()._create_chat_completion(
                 model=model,
-                messages=messages,
+                messages=[],
                 timeout=timeout,
-                tools=tools,
-                tool_choice=tool_choice,
+                tools=None,
+                tool_choice=None,
                 stream=stream,
                 **kwargs,
             )
@@ -250,6 +489,98 @@ class AntigravityACPClient(ACPClient):
             return result
         finally:
             self._clear_call_state()
+
+    @contextlib.contextmanager
+    def _session(
+        self,
+        timeout_seconds: float,
+        *,
+        allow_file_requests: bool = True,
+        system_prompt_append: str | None = None,
+    ) -> Iterator[tuple[dict[str, Any], Any]]:
+        """Start one ACP process and yield its ``session/new`` result plus request callable."""
+        proc = self._spawn()
+        inbox: queue.Queue[dict[str, Any]] = queue.Queue()
+        stderr_tail: deque[str] = deque(maxlen=40)
+
+        def _decode(line: str) -> dict[str, Any]:
+            try:
+                return json.loads(line)
+            except Exception:
+                return {"raw": line.rstrip("\n")}
+
+        def _pump(stream: Any, sink: Any) -> None:
+            for line in stream or ():
+                sink(line)
+
+        threading.Thread(target=_pump, args=(proc.stdout, lambda line: inbox.put(_decode(line))), daemon=True).start()
+        stderr_pump = threading.Thread(
+            target=_pump,
+            args=(proc.stderr, lambda line: stderr_tail.append(line.rstrip("\n"))),
+            daemon=True,
+        )
+        stderr_pump.start()
+        request_ids = iter(range(1, 1 << 62))
+        session_deadline = time.monotonic() + timeout_seconds
+
+        def _request(
+            method: str,
+            params: dict[str, Any],
+            *,
+            text_parts: list[str] | None = None,
+            reasoning_parts: list[str] | None = None,
+        ) -> Any:
+            request_id = next(request_ids)
+            try:
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n")
+                proc.stdin.flush()
+            except OSError as exc:
+                if not isinstance(exc, BrokenPipeError) and exc.errno != errno.EINVAL:
+                    raise
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
+                if proc.poll() is None:
+                    raise
+            while time.monotonic() < session_deadline and proc.poll() is None:
+                try:
+                    msg = inbox.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if self._handle_server_message(
+                    msg,
+                    process=proc,
+                    cwd=self._acp_cwd,
+                    text_parts=text_parts,
+                    reasoning_parts=reasoning_parts,
+                    allow_file_requests=allow_file_requests,
+                ) or msg.get("id") != request_id:
+                    continue
+                if "error" in msg:
+                    raise RuntimeError(self._request_error(method, msg.get("error") or {}))
+                return msg.get("result")
+            if proc.poll() is not None:
+                stderr_pump.join(timeout=1.0)
+                stderr_text = "\n".join(stderr_tail).strip()
+                if (vendor_error := self.early_exit_error(stderr_text)) is not None:
+                    raise RuntimeError(vendor_error)
+                raise RuntimeError(f"{self.label} process exited early: {stderr_text or f'exit code {proc.returncode}'}")
+            raise TimeoutError(f"Timed out waiting for {self.label} response to {method}.")
+
+        try:
+            init_result = _request("initialize", _INITIALIZE_PARAMS)
+            use_sys_meta = bool(system_prompt_append) and _supports_system_prompt_append(init_result)
+            self._call_state.system_prompt_attached = use_sys_meta
+
+            session_params: dict[str, Any] = {"cwd": self._acp_cwd, "mcpServers": []}
+            if use_sys_meta:
+                session_params["_meta"] = {"antigravity": {"systemPrompt": {"append": system_prompt_append}}}
+
+            session = _request("session/new", session_params) or {}
+            if not str(session.get("sessionId") or "").strip():
+                raise RuntimeError(f"{self.label} did not return a sessionId.")
+            yield session, _request
+        finally:
+            self._release_process(proc)
 
     @classmethod
     def _record_usage(cls, usage: dict[str, Any]) -> None:
@@ -274,7 +605,10 @@ class AntigravityACPClient(ACPClient):
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
         requested_model = str(model or "").strip()
-        with self._session(timeout_seconds) as (session, _request):
+        system_append = getattr(self._call_state, "system_append", None)
+        user_prompt = getattr(self._call_state, "user_prompt", None)
+
+        with self._session(timeout_seconds, system_prompt_append=system_append) as (session, _request):
             session_id = str(session.get("sessionId") or "").strip()
             catalog = parse_session_catalog(session)
             self._store_session_info(catalog)
@@ -336,10 +670,14 @@ class AntigravityACPClient(ACPClient):
                         exc,
                     )
 
+            effective_prompt = user_prompt if user_prompt is not None else prompt_text
+            if system_append and not getattr(self._call_state, "system_prompt_attached", True):
+                effective_prompt = f"{system_append}\n\n{effective_prompt}" if effective_prompt else system_append
+
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
             image_blocks = getattr(self._call_state, "image_blocks", None) or []
-            prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}, *image_blocks]
+            prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": effective_prompt}, *image_blocks]
             prompt_result = _request(
                 "session/prompt",
                 {"sessionId": session_id, "prompt": prompt_blocks},

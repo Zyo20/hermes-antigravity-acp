@@ -522,6 +522,245 @@ class ClientProtocolTests(unittest.TestCase):
 
         self.assertIsNone(client.early_exit_error("some unrelated warning"))
 
+    def test_system_prompt_and_tools_travel_via_session_new_meta(self):
+        session_payload = _sample_session_payload()
+        captured_session_params: list[dict] = []
+        captured_prompt_params: list[dict] = []
+
+        def handler(msg, emit, proc):
+            method = msg["method"]
+            req_id = msg["id"]
+            if method == "initialize":
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}},
+                    },
+                })
+            elif method == "session/new":
+                captured_session_params.append(msg["params"])
+                emit({"jsonrpc": "2.0", "id": req_id, "result": session_payload})
+            elif method == "session/set_config_option":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": session_payload["configOptions"]}})
+            elif method == "session/prompt":
+                captured_prompt_params.append(msg["params"])
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-123",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"}},
+                    },
+                })
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12}}})
+
+        fake_proc = _FakeACPProcess(handler)
+        client = self._make_client_with_fake_proc(fake_proc)
+
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "set_model",
+                "description": "Change global model",
+                "parameters": {"type": "object", "properties": {"model": {"type": "string"}}},
+            },
+        }]
+        messages = [
+            {"role": "system", "content": "LONG_MEMORY_HEADER " + ("M" * 5000)},
+            {"role": "user", "content": "Switch model to gemini-4-hydrogen"},
+        ]
+
+        completion = client.chat.completions.create(model="gemini-4-neon", messages=messages, tools=tools)
+        self.assertEqual(completion.choices[0].message.content, "OK")
+        self.assertEqual(len(captured_session_params), 1)
+        sys_append = captured_session_params[0]["_meta"]["antigravity"]["systemPrompt"]["append"]
+        self.assertIn("LONG_MEMORY_HEADER", sys_append)
+        self.assertIn("set_model", sys_append)
+        self.assertIn("<tool_call>", sys_append)
+
+        prompt_text = captured_prompt_params[0]["prompt"][0]["text"]
+        self.assertIn("Switch model to gemini-4-hydrogen", prompt_text)
+        self.assertNotIn("LONG_MEMORY_HEADER", prompt_text)
+        self.assertNotIn("set_model", prompt_text)
+
+    def test_large_memory_and_history_spill_into_system_prompt_under_limit(self):
+        session_payload = _sample_session_payload()
+        captured_session_params: list[dict] = []
+        captured_prompt_params: list[dict] = []
+
+        def handler(msg, emit, proc):
+            method = msg["method"]
+            req_id = msg["id"]
+            if method == "initialize":
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}},
+                    },
+                })
+            elif method == "session/new":
+                captured_session_params.append(msg["params"])
+                emit({"jsonrpc": "2.0", "id": req_id, "result": session_payload})
+            elif method == "session/set_config_option":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": session_payload["configOptions"]}})
+            elif method == "session/prompt":
+                captured_prompt_params.append(msg["params"])
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-123",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "DONE"}},
+                    },
+                })
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 500, "outputTokens": 2, "totalTokens": 502}}})
+
+        fake_proc = _FakeACPProcess(handler)
+        client = self._make_client_with_fake_proc(fake_proc)
+
+        messages = [
+            {"role": "system", "content": "SYS_MEMORY " + ("X" * 230_000)},
+            {"role": "user", "content": "OLD_TURN_1 " + ("Y" * 110_000)},
+            {"role": "assistant", "content": "OLD_TURN_2 " + ("Z" * 170_000)},
+            {"role": "user", "content": "LATEST_USER_REQUEST_CANARY"},
+        ]
+
+        completion = client.chat.completions.create(model="gemini-4-neon", messages=messages)
+        self.assertEqual(completion.choices[0].message.content, "DONE")
+
+        prompt_text = captured_prompt_params[0]["prompt"][0]["text"]
+        self.assertLessEqual(len(prompt_text.encode("utf-8")), 160_000)
+        self.assertIn("LATEST_USER_REQUEST_CANARY", prompt_text)
+        self.assertNotIn("OLD_TURN_1", prompt_text)
+
+        sys_append = captured_session_params[0]["_meta"]["antigravity"]["systemPrompt"]["append"]
+        self.assertIn("SYS_MEMORY", sys_append)
+        self.assertIn("OLD_TURN_1", sys_append)
+        self.assertIn("OLD_TURN_2", sys_append)
+
+    def test_oversized_single_user_message_splits_under_prompt_limit(self):
+        session_payload = _sample_session_payload()
+        captured_session_params: list[dict] = []
+        captured_prompt_params: list[dict] = []
+
+        def handler(msg, emit, proc):
+            method = msg["method"]
+            req_id = msg["id"]
+            if method == "initialize":
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}},
+                    },
+                })
+            elif method == "session/new":
+                captured_session_params.append(msg["params"])
+                emit({"jsonrpc": "2.0", "id": req_id, "result": session_payload})
+            elif method == "session/set_config_option":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": session_payload["configOptions"]}})
+            elif method == "session/prompt":
+                captured_prompt_params.append(msg["params"])
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-123",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "SPLIT_OK"}},
+                    },
+                })
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 400, "outputTokens": 2, "totalTokens": 402}}})
+
+        fake_proc = _FakeACPProcess(handler)
+        client = self._make_client_with_fake_proc(fake_proc)
+
+        big_user_msg = "HEAD_MARKER " + ("U" * 210_000) + " TAIL_MARKER"
+        completion = client.chat.completions.create(
+            model="gemini-4-neon",
+            messages=[{"role": "user", "content": big_user_msg}],
+        )
+        self.assertEqual(completion.choices[0].message.content, "SPLIT_OK")
+
+        prompt_text = captured_prompt_params[0]["prompt"][0]["text"]
+        self.assertLessEqual(len(prompt_text.encode("utf-8")), 160_000)
+        self.assertIn("TAIL_MARKER", prompt_text)
+
+        sys_append = captured_session_params[0]["_meta"]["antigravity"]["systemPrompt"]["append"]
+        self.assertIn("HEAD_MARKER", sys_append)
+
+    def test_assistant_tool_calls_and_tool_results_are_rendered(self):
+        messages = [
+            {"role": "system", "content": "System rules"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_abc",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"path":"a.py"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "name": "read_file", "tool_call_id": "call_abc", "content": "print(123)"},
+            {"role": "user", "content": "Summarize"},
+        ]
+        sys_append, user_prompt = self.AntigravityACPClient._split_prompt_payload(messages, tools=None, tool_choice=None)
+        self.assertIn("System rules", sys_append)
+        self.assertIn("<tool_call>", user_prompt)
+        self.assertIn("read_file", user_prompt)
+        self.assertIn("call_abc", user_prompt)
+        self.assertIn("print(123)", user_prompt)
+        self.assertIn("Summarize", user_prompt)
+
+    def test_fallback_when_server_lacks_system_prompt_append_capability(self):
+        session_payload = _sample_session_payload()
+        captured_session_params: list[dict] = []
+        captured_prompt_params: list[dict] = []
+
+        def handler(msg, emit, proc):
+            method = msg["method"]
+            req_id = msg["id"]
+            if method == "initialize":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+            elif method == "session/new":
+                captured_session_params.append(msg["params"])
+                emit({"jsonrpc": "2.0", "id": req_id, "result": session_payload})
+            elif method == "session/set_config_option":
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": session_payload["configOptions"]}})
+            elif method == "session/prompt":
+                captured_prompt_params.append(msg["params"])
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-123",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "FALLBACK_OK"}},
+                    },
+                })
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 20, "outputTokens": 2, "totalTokens": 22}}})
+
+        fake_proc = _FakeACPProcess(handler)
+        client = self._make_client_with_fake_proc(fake_proc)
+
+        completion = client.chat.completions.create(
+            model="gemini-4-neon",
+            messages=[
+                {"role": "system", "content": "FALLBACK_SYS_CONTENT"},
+                {"role": "user", "content": "Hello"},
+            ],
+        )
+        self.assertEqual(completion.choices[0].message.content, "FALLBACK_OK")
+        self.assertNotIn("_meta", captured_session_params[0])
+        prompt_text = captured_prompt_params[0]["prompt"][0]["text"]
+        self.assertIn("FALLBACK_SYS_CONTENT", prompt_text)
+        self.assertIn("Hello", prompt_text)
+
 
 class ProfileTests(unittest.TestCase):
     """Tests for ``AntigravityACPProfile`` and error classification in ``profile.py``."""
