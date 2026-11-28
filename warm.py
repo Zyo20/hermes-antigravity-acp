@@ -279,9 +279,12 @@ class WarmPool:
         """Lease the session ``messages`` continues; ``(None, 0, reason)`` on a miss."""
         self.reap()
         reasons = []
+        other_config = 0
         with self._lock:
+            idle_total = len(self._idle)
             for ws in sorted(self._idle, key=lambda w: w.last_used, reverse=True):
                 if ws.config_key != config_key:
+                    other_config += 1
                     continue
                 start, reason = match_delta_start(ws, messages)
                 if start is None:
@@ -292,7 +295,11 @@ class WarmPool:
             else:
                 ws = None
         if ws is None:
-            return None, 0, ("miss:" + ",".join(reasons)) if reasons else "miss:none-idle"
+            if reasons:
+                return None, 0, "miss:" + ",".join(reasons)
+            if other_config:
+                return None, 0, f"miss:other-config(idle={idle_total})"
+            return None, 0, "miss:none-idle"
         if not ws.conn.alive():
             ws.conn.close()
             return None, 0, "miss:process-exited"

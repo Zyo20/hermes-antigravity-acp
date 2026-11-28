@@ -515,6 +515,7 @@ class WarmSessionProtocolTests(unittest.TestCase):
         continued = [*history, {"role": "assistant", "content": "one"}, {"role": "user", "content": "more"}]
         self._client(fake3.proc).chat.completions.create(model="gemini-3.8-flash", messages=continued)
         self.assertEqual(fake3.methods.count("session/new"), 1)  # different model -> different warm key
+        self.assertEqual(self.warm.POOL.checkout("no-such-key", continued)[2], "miss:other-config(idle=2)")
         self.assertLessEqual(self.warm.POOL.idle_count(), 2)
 
     def test_disabled_capacity_and_eviction(self):
