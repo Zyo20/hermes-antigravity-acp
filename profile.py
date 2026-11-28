@@ -29,11 +29,18 @@ from .catalog import (
     strip_provider_prefix,
 )
 from .client import AntigravityACPClient
+from .quota import classify_quota, parse_quota_details, summarize_quota
 
 logger = logging.getLogger(__name__)
 
 _AUTH_ERROR_MARKERS = ("login", "auth", "unauthorized", "unauthenticated", "-32000")
-_RATE_LIMIT_MARKERS = ("quota", "rate limit", "resource_exhausted", "429")
+
+
+def _quota_details_for(error: Any, message: str, error_code: Any, body: Any) -> dict[str, Any]:
+    details = getattr(error, "quota", None)
+    if isinstance(details, dict) and details:
+        return details
+    return parse_quota_details(getattr(error, "rpc_error", None), body, message, str(error_code or ""), str(error or ""))
 
 
 def _classify_antigravity_error(
@@ -45,13 +52,37 @@ def _classify_antigravity_error(
     body: Any = None,
     model: str | None = None,
 ) -> dict[str, Any] | None:
-    """Classify Antigravity ACP auth and quota/rate-limit failures for failover."""
-    del body, model
+    """Classify Antigravity ACP auth and quota/rate-limit failures for retry vs. failover.
+
+    * hard quota (``QUOTA_EXHAUSTED``, a per-day quota, "quota will reset after 3h", or a declared
+      wait over two minutes): ``billing`` verdict, not retryable, fall back now. Hermes arms the
+      primary's cooldown until ``reset_at`` instead of re-sending a 100k-token prompt N times.
+    * server capacity (``MODEL_CAPACITY_EXHAUSTED``): ``overloaded``, retry with backoff then fall back.
+    * short throttle (``RATE_LIMIT_EXCEEDED`` with a seconds-scale ``retryDelay``): ``rate_limit``.
+    """
+    del model
+    details = _quota_details_for(error, message, error_code, body)
+    kind = classify_quota(details) if details or status_code == 429 else None
+    if status_code == 429 and kind is None:
+        kind = "rate"
+    if kind is not None:
+        context: dict[str, Any] = {"antigravity_quota_kind": kind}
+        if isinstance(details.get("reset_at"), (int, float)):
+            context["reset_at"] = details["reset_at"]
+        if isinstance(details.get("retry_after"), (int, float)):
+            context["retry_after"] = details["retry_after"]
+        summary = summarize_quota(details)
+        if summary:
+            context["antigravity_quota"] = summary
+        if kind == "hard":
+            context["quota_exhausted"] = True
+            return {"reason": "billing", "retryable": False, "should_fallback": True, "error_context": context}
+        if kind == "capacity":
+            return {"reason": "overloaded", "retryable": True, "should_fallback": True, "error_context": context}
+        return {"reason": "rate_limit", "retryable": True, "should_fallback": True, "error_context": context}
     text = f"{message or ''} {error_code or ''} {error or ''}".lower()
     if any(marker in text for marker in _AUTH_ERROR_MARKERS):
         return {"reason": "auth", "retryable": False, "should_fallback": True}
-    if status_code == 429 or any(marker in text for marker in _RATE_LIMIT_MARKERS):
-        return {"reason": "rate_limit", "retryable": True, "should_fallback": True}
     return None
 
 

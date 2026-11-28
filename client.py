@@ -31,6 +31,7 @@ from .catalog import (
     split_model_and_effort,
     strip_provider_prefix,
 )
+from .quota import classify_quota, parse_quota_details, summarize_quota
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,31 @@ _ROLE_LABELS = {
     "context": "Context",
 }
 _PROMPT_FOOTER = "Continue the conversation from the latest user request."
+_MAX_ERROR_DATA_CHARS = 2000
+
+
+class AntigravityACPError(RuntimeError):
+    """A JSON-RPC error from ``agy acp`` that keeps the raw ``code``/``data`` for Hermes's classifier.
+
+    ``status_code`` is 429 when the payload is a Google ``RESOURCE_EXHAUSTED``/quota failure, and
+    ``body`` mirrors the ``{"error": {...}}`` shape Hermes reads ``message``/``retry_after`` from.
+    """
+
+    def __init__(self, text: str, *, method: str, error: Any) -> None:
+        super().__init__(text)
+        self.method = method
+        self.rpc_error = error if isinstance(error, dict) else {"message": str(error)}
+        self.rpc_code = self.rpc_error.get("code")
+        self.rpc_data = self.rpc_error.get("data")
+        self.quota = parse_quota_details(self.rpc_error)
+        self.quota_kind = classify_quota(self.quota)
+        self.status_code: int | None = 429 if self.quota else None
+        body_error: dict[str, Any] = {"message": str(self.rpc_error.get("message") or text)}
+        if self.quota.get("status"):
+            body_error["status"] = self.quota["status"]
+        if isinstance(self.quota.get("retry_after"), (int, float)) and self.quota["retry_after"] > 0:
+            body_error["retry_after"] = self.quota["retry_after"]
+        self.body: dict[str, Any] = {"error": body_error}
 
 
 def _supports_system_prompt_append(init_result: Any) -> bool:
@@ -557,7 +583,8 @@ class AntigravityACPClient(ACPClient):
                 ) or msg.get("id") != request_id:
                     continue
                 if "error" in msg:
-                    raise RuntimeError(self._request_error(method, msg.get("error") or {}))
+                    err = msg.get("error") or {}
+                    raise AntigravityACPError(self._request_error(method, err), method=method, error=err)
                 return msg.get("result")
             if proc.poll() is not None:
                 stderr_pump.join(timeout=1.0)
@@ -732,6 +759,37 @@ class AntigravityACPClient(ACPClient):
     def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:
         """Return advertised base model IDs from a short-lived ACP session."""
         return self.probe_session(timeout_seconds=timeout_seconds)["model_ids"]
+
+    def _request_error(self, method: str, err: Any) -> str:
+        """Base Hermes error text plus the JSON-RPC ``code``/``data`` (quota metric, retry delay, reset time)."""
+        text = super()._request_error(method, err)
+        if not isinstance(err, dict):
+            return text
+        extras: list[str] = []
+        if err.get("code") is not None:
+            extras.append(f"code={err.get('code')}")
+        summary = summarize_quota(parse_quota_details(err))
+        if summary:
+            extras.append(summary)
+        data = err.get("data")
+        if data not in (None, "", {}, []):
+            try:
+                rendered = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, sort_keys=True)
+            except (TypeError, ValueError):
+                rendered = repr(data)
+            if len(rendered) > _MAX_ERROR_DATA_CHARS:
+                rendered = rendered[:_MAX_ERROR_DATA_CHARS] + "...(truncated)"
+            extras.append(f"data={rendered}")
+        if extras:
+            text = f"{text} [{' | '.join(extras)}]"
+        if self._is_quota_error_text(text):
+            logger.warning("%s", text)
+        return text
+
+    @staticmethod
+    def _is_quota_error_text(text: str) -> bool:
+        lower = text.lower()
+        return "429" in lower or "resource_exhausted" in lower or "quota" in lower
 
     def early_exit_error(self, stderr_text: str) -> str | None:
         """Translate known ``agy acp`` early-exit stderr messages into actionable user guidance."""
