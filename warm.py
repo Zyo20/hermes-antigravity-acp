@@ -146,10 +146,10 @@ def _tool_call_names(message: dict[str, Any]) -> tuple[str, ...]:
     return tuple(names)
 
 
-def message_key(message: Any) -> str:
-    """Stable digest of what a message says (role, text, images, tool calls/results); ignores ids and extras."""
+def message_payload(message: Any) -> dict[str, Any]:
+    """The parts of a message that matter for reuse (role, text, images, tool calls/results); ids and extras dropped."""
     if not isinstance(message, dict):
-        return hashlib.sha256(repr(message).encode("utf-8")).hexdigest()
+        return {"role": "?", "content": repr(message)}
     calls = []
     for call in message.get("tool_calls") or ():
         if isinstance(call, dict):
@@ -163,8 +163,41 @@ def message_key(message: Any) -> str:
         "tool_call_id": str(message.get("tool_call_id") or ""),
         "name": str(message.get("name") or ""),
     }
+    return payload
+
+
+def payload_key(payload: dict[str, Any]) -> str:
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def message_key(message: Any) -> str:
+    """Stable digest of :func:`message_payload`."""
+    return payload_key(message_payload(message))
+
+
+_DIFF_SNIPPET_CHARS = 60
+
+
+def describe_change(old: dict[str, Any] | None, new: dict[str, Any]) -> str:
+    """Short description of how a message changed: field, lengths, first differing offset and snippets."""
+    if not isinstance(old, dict):
+        return f"role={new.get('role')}"
+    fields = [k for k in sorted(set(old) | set(new)) if old.get(k) != new.get(k)]
+    parts = [f"role={old.get('role')}->{new.get('role')}" if old.get("role") != new.get("role") else f"role={new.get('role')}"]
+    parts.append("fields=" + ",".join(fields))
+    if "content" in fields:
+        a, b = str(old.get("content") or ""), str(new.get("content") or "")
+        offset = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+        lo = max(0, offset - 20)
+        parts.append(f"len={len(a)}->{len(b)}")
+        parts.append(f"at={offset}")
+        parts.append(f"old={a[lo:offset + _DIFF_SNIPPET_CHARS]!r}")
+        parts.append(f"new={b[lo:offset + _DIFF_SNIPPET_CHARS]!r}")
+    for key in ("tool_calls", "tool_call_id", "name", "images"):
+        if key in fields:
+            parts.append(f"{key}: {str(old.get(key))[:80]!r}->{str(new.get(key))[:80]!r}")
+    return " ".join(parts)
 
 
 def _collapse(text: str) -> str:
@@ -209,6 +242,7 @@ class WarmSession:
     seen_keys: list[str]
     reply: tuple[tuple[str, ...], str]
     model_key: str = ""
+    seen_payloads: list[dict[str, Any]] = field(default_factory=list)
     turns: int = 1
     created: float = field(default_factory=time.monotonic)
     last_used: float = field(default_factory=time.monotonic)
@@ -221,8 +255,10 @@ def match_delta_start(ws: WarmSession, messages: list[dict[str, Any]]) -> tuple[
     if len(messages) < n + 2:
         return None, "no-new-messages"
     for idx in range(n):
-        if message_key(messages[idx]) != seen[idx]:
-            return None, f"history-changed@{idx}"
+        payload = message_payload(messages[idx])
+        if payload_key(payload) != seen[idx]:
+            old = ws.seen_payloads[idx] if idx < len(ws.seen_payloads) else None
+            return None, f"history-changed@{idx}/{n}[{describe_change(old, payload)}]"
     if not assistant_matches(messages[n], ws.reply):
         return None, "reply-differs"
     delta = messages[n + 1 :]

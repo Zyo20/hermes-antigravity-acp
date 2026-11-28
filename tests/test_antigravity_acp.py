@@ -386,7 +386,12 @@ class WarmMatchingTests(unittest.TestCase):
         self.assertEqual(self.warm.match_delta_start(ws, [*sent, reply, new_user]), (3, "hit"))
         self.assertEqual(self.warm.match_delta_start(ws, sent)[1], "no-new-messages")  # retry of the same request
         edited = [{"role": "system", "content": "S2"}, sent[1], reply, new_user]
-        self.assertEqual(self.warm.match_delta_start(ws, edited)[1], "history-changed@0")
+        ws.seen_payloads = [self.warm.message_payload(m) for m in sent]
+        reason = self.warm.match_delta_start(ws, edited)[1]
+        self.assertTrue(reason.startswith("history-changed@0/2["), reason)
+        self.assertIn("fields=content", reason)
+        self.assertIn("len=1->2", reason)
+        self.assertIn("at=1", reason)
         other_reply = {"role": "assistant", "content": "A different model said this"}
         self.assertEqual(self.warm.match_delta_start(ws, [*sent, other_reply, new_user])[1], "reply-differs")
         self.assertEqual(

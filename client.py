@@ -36,7 +36,7 @@ from .catalog import (
     strip_provider_prefix,
 )
 from .quota import classify_quota, parse_quota_details, summarize_quota
-from .warm import POOL, ACPConnection, WarmSession, message_key, reply_signature, warm_capacity
+from .warm import POOL, ACPConnection, WarmSession, message_payload, payload_key, reply_signature, warm_capacity
 
 logger = logging.getLogger(__name__)
 
@@ -937,7 +937,8 @@ class AntigravityACPClient(ACPClient):
                 system_append=None,
                 effective_prompt=delta_prompt,
             )
-            ws.seen_keys = [message_key(m) for m in messages]
+            ws.seen_payloads = [message_payload(m) for m in messages]
+            ws.seen_keys = [payload_key(p) for p in ws.seen_payloads]
             ws.reply = reply_signature(reply_text)
             ws.turns += 1
             keep = True
@@ -1060,10 +1061,12 @@ class AntigravityACPClient(ACPClient):
                 effective_prompt=effective_prompt,
             )
             if pool_key is not None and isinstance(messages, list):
+                payloads = [message_payload(m) for m in messages]
                 ws = WarmSession(
                     conn=conn,
                     config_key=pool_key,
-                    seen_keys=[message_key(m) for m in messages],
+                    seen_keys=[payload_key(p) for p in payloads],
+                    seen_payloads=payloads,
                     reply=reply_signature(reply_text),
                     model_key=model_key,
                 )
