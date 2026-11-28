@@ -660,6 +660,79 @@ class ClientProtocolTests(unittest.TestCase):
         self.assertIn("tool_call:1", line)
         self.assertIn("'I could not run that command.'", line)
 
+    def _reply_handler(self, reply_text: str, *, usage: dict | None):
+        session_payload = _sample_session_payload()
+
+        def handler(msg, emit, proc):
+            method = msg["method"]
+            if method == "initialize":
+                emit({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                emit({"jsonrpc": "2.0", "id": msg["id"], "result": session_payload})
+            elif method == "session/prompt":
+                emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-123", "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply_text}}}})
+                result = {"stopReason": "end_turn", **({"usage": usage} if usage else {})}
+                emit({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+            else:
+                emit({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+
+        return handler
+
+    def test_agy_error_reply_text_becomes_classified_429(self):
+        from agent.error_classifier import FailoverReason, classify_api_error
+        from antigravity_acp import profile as profile_mod
+        from antigravity_acp.client import AntigravityACPError
+
+        reply = "\u26a0 RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."
+        client = self._make_client_with_fake_proc(_FakeACPProcess(self._reply_handler(reply, usage=None)))
+        with self.assertLogs("antigravity_acp.client", level="WARNING"):
+            with self.assertRaises(AntigravityACPError) as ctx:
+                client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=10
+                )
+        exc = ctx.exception
+        self.assertEqual(exc.status_code, 429)
+        self.assertEqual(exc.quota_kind, "hard")
+        self.assertIn("RESOURCE_EXHAUSTED", str(exc))
+        with mock.patch("providers.get_provider_profile", return_value=profile_mod.ANTIGRAVITY_ACP_PROFILE):
+            verdict = classify_api_error(exc, provider="antigravity-acp", model="gemini-4-neon")
+        self.assertEqual(verdict.reason, FailoverReason.billing)
+        self.assertFalse(verdict.retryable)
+        self.assertTrue(verdict.should_fallback)
+
+    def test_agy_non_quota_error_reply_keeps_http_status(self):
+        from antigravity_acp.client import AntigravityACPError
+
+        reply = "\u26a0 UNAVAILABLE (code 503): The service is currently unavailable."
+        client = self._make_client_with_fake_proc(_FakeACPProcess(self._reply_handler(reply, usage=None)))
+        with self.assertLogs("antigravity_acp.client", level="WARNING"):
+            with self.assertRaises(AntigravityACPError) as ctx:
+                client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=10
+                )
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertIsNone(ctx.exception.quota_kind)
+
+    def test_normal_replies_resembling_errors_are_not_converted(self):
+        # With usage present the model really answered, even if it quotes an error string.
+        quoted = "\u26a0 RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."
+        client = self._make_client_with_fake_proc(
+            _FakeACPProcess(self._reply_handler(quoted, usage={"inputTokens": 10, "outputTokens": 20}))
+        )
+        result = client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "what does that error mean?"}], timeout=10
+        )
+        self.assertEqual(result.choices[0].message.content, quoted)
+
+        client2 = self._make_client_with_fake_proc(
+            _FakeACPProcess(self._reply_handler("A 429 (code 429): means slow down.", usage=None))
+        )
+        result2 = client2.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=10
+        )
+        self.assertIn("slow down", result2.choices[0].message.content)
+
     def test_request_error_truncates_large_data(self):
         client = self.AntigravityACPClient(command="agy", args=["acp", "--stdio"])
         text = client._request_error("session/prompt", {"code": -32603, "message": "boom", "data": "x" * 10_000})

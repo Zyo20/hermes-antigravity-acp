@@ -26,7 +26,9 @@ from typing import Any
 # A provider-declared wait longer than this is not worth riding out in the retry loop.
 HARD_QUOTA_RETRY_THRESHOLD_SECONDS = 120.0
 
-_HARD_REASONS = frozenset({"QUOTA_EXHAUSTED", "INSUFFICIENT_QUOTA", "BILLING_DISABLED"})
+# AGY_RETRIES_EXHAUSTED: synthetic reason for a 429 that ``agy acp`` already retried internally (~140 s)
+# before handing it back as reply text; retrying it again from Hermes only repeats that wait.
+_HARD_REASONS = frozenset({"QUOTA_EXHAUSTED", "INSUFFICIENT_QUOTA", "BILLING_DISABLED", "AGY_RETRIES_EXHAUSTED"})
 _CAPACITY_REASONS = frozenset({"MODEL_CAPACITY_EXHAUSTED", "CAPACITY_EXHAUSTED", "SERVER_OVERLOADED"})
 _RATE_REASONS = frozenset({"RATE_LIMIT_EXCEEDED", "RESOURCE_EXHAUSTED"})
 _HARD_TEXT_MARKERS = (

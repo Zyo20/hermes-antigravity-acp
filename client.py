@@ -7,6 +7,7 @@ import errno
 import json
 import logging
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -87,6 +88,26 @@ _ROLE_LABELS = {
 }
 _PROMPT_FOOTER = "Continue the conversation from the latest user request."
 _MAX_ERROR_DATA_CHARS = 2000
+# ``agy acp`` reports upstream failures it gave up retrying as a plain reply, e.g.
+# "⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."
+_AGY_REPLY_ERROR_RE = re.compile(r"^\s*(?:⚠\ufe0f?\s*)?([A-Z][A-Z_]+)\s*\(code\s*(\d{3})\)\s*:\s*(.+?)\s*$", re.DOTALL)
+_AGY_REPLY_ERROR_MAX_CHARS = 2000
+
+
+def _agy_error_from_reply(text: str) -> dict[str, Any] | None:
+    """Turn an ``agy`` error-as-reply into a JSON-RPC-style error dict, or None for a normal reply."""
+    if not text or len(text) > _AGY_REPLY_ERROR_MAX_CHARS:
+        return None
+    match = _AGY_REPLY_ERROR_RE.match(text)
+    if not match:
+        return None
+    status, code, message = match.group(1), int(match.group(2)), match.group(3)
+    if not 400 <= code < 600:
+        return None
+    upstream: dict[str, Any] = {"code": code, "status": status, "message": message}
+    if code == 429 or status == "RESOURCE_EXHAUSTED":
+        upstream["details"] = [{"reason": "AGY_RETRIES_EXHAUSTED"}]
+    return {"code": code, "message": text.strip(), "data": {"source": "agy reply text", "error": upstream}}
 
 
 class AntigravityACPError(RuntimeError):
@@ -96,7 +117,7 @@ class AntigravityACPError(RuntimeError):
     ``body`` mirrors the ``{"error": {...}}`` shape Hermes reads ``message``/``retry_after`` from.
     """
 
-    def __init__(self, text: str, *, method: str, error: Any) -> None:
+    def __init__(self, text: str, *, method: str, error: Any, http_status: int | None = None) -> None:
         super().__init__(text)
         self.method = method
         self.rpc_error = error if isinstance(error, dict) else {"message": str(error)}
@@ -104,7 +125,7 @@ class AntigravityACPError(RuntimeError):
         self.rpc_data = self.rpc_error.get("data")
         self.quota = parse_quota_details(self.rpc_error)
         self.quota_kind = classify_quota(self.quota)
-        self.status_code: int | None = 429 if self.quota else None
+        self.status_code: int | None = http_status or (429 if self.quota else None)
         body_error: dict[str, Any] = {"message": str(self.rpc_error.get("message") or text)}
         if self.quota.get("status"):
             body_error["status"] = self.quota["status"]
@@ -751,7 +772,15 @@ class AntigravityACPClient(ACPClient):
 
             model_key = base_model or requested_model or str(catalog.get("current_model") or "").strip()
             self._record_context_size(model_key, getattr(self._call_state, "context_size", None))
-            return "".join(text_parts), "".join(reasoning_parts)
+            reply_text = "".join(text_parts)
+            if not isinstance(usage, dict) and (reply_error := _agy_error_from_reply(reply_text)) is not None:
+                raise AntigravityACPError(
+                    self._request_error("session/prompt", reply_error),
+                    method="session/prompt",
+                    error=reply_error,
+                    http_status=reply_error["code"],
+                )
+            return reply_text, "".join(reasoning_parts)
 
     def _handle_server_message(
         self,

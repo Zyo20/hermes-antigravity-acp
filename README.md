@@ -77,6 +77,11 @@ Classification for Hermes's retry/fallback loop:
 | `capacity` | `MODEL_CAPACITY_EXHAUSTED` / "no capacity available" | `overloaded`: back off, then fall back |
 | `rate` | short `RATE_LIMIT_EXCEEDED` / bare 429 | `rate_limit`: back off (honours `retry_after`), then fall back |
 
+`agy acp` sometimes retries a 429 internally (~140 s) and then returns it as ordinary reply text
+(`⚠ RESOURCE_EXHAUSTED (code 429): ...`, `stopReason: end_turn`, no usage). The plugin turns such a
+reply into a real error. A 429 that `agy` already retried counts as `hard`, so Hermes falls back
+instead of repeating the wait.
+
 Configure `fallback_providers` in Hermes so a hard quota has somewhere to go.
 
 ## Environment Overrides
