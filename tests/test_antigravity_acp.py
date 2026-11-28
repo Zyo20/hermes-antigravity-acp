@@ -626,6 +626,40 @@ class ClientProtocolTests(unittest.TestCase):
         self.assertEqual(exc.rpc_code, -32603)
         self.assertEqual(exc.body["error"]["retry_after"], 7200.0)
 
+    def test_call_trace_logs_agy_tool_use_and_permission_denials(self):
+        session_payload = _sample_session_payload()
+
+        def handler(msg, emit, proc):
+            method = msg["method"]
+            if method == "initialize":
+                emit({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                emit({"jsonrpc": "2.0", "id": msg["id"], "result": session_payload})
+            elif method == "session/prompt":
+                sid = msg["params"]["sessionId"]
+                emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "run_command: ls ~", "kind": "execute", "status": "pending"}}})
+                emit({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": {
+                    "sessionId": sid, "toolCall": {"toolCallId": "t1", "title": "run_command: ls ~"}, "options": []}})
+                emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "I could not run that command."}}}})
+                emit({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn", "usage": {"inputTokens": 5, "outputTokens": 2}}})
+            else:
+                emit({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+
+        client = self._make_client_with_fake_proc(_FakeACPProcess(handler))
+        with self.assertLogs("antigravity_acp.client", level="WARNING") as logs:
+            client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=10
+            )
+        line = next(rec for rec in logs.output if "Antigravity ACP call:" in rec)
+        self.assertIn("agy_tools=[run_command: ls ~[pending]]", line)
+        self.assertIn("permissions_denied=1[run_command: ls ~]", line)
+        self.assertIn("stop=end_turn", line)
+        self.assertIn("session/prompt=", line)
+        self.assertIn("tool_call:1", line)
+        self.assertIn("'I could not run that command.'", line)
+
     def test_request_error_truncates_large_data(self):
         client = self.AntigravityACPClient(command="agy", args=["acp", "--stdio"])
         text = client._request_error("session/prompt", {"code": -32603, "message": "boom", "data": "x" * 10_000})
