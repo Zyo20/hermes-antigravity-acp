@@ -277,6 +277,69 @@ class CatalogTests(unittest.TestCase):
         )
 
 
+def _google_quota_rpc_error(reason: str, *, retry_delay: str | None = None, reset_delay: str | None = None) -> dict:
+    """JSON-RPC error shaped like ``agy acp`` forwarding a Google ``google.rpc.Status`` 429."""
+    details: list[dict] = [
+        {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": reason,
+            "domain": "cloudcode-pa.googleapis.com",
+            "metadata": {"model": "gemini-4-hydrogen", **({"quotaResetDelay": reset_delay} if reset_delay else {})},
+        }
+    ]
+    if retry_delay:
+        details.append({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": retry_delay})
+    status = {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Resource has been exhausted", "details": details}}
+    return {"code": -32603, "message": "Internal error: 429 RESOURCE_EXHAUSTED", "data": json.dumps(status)}
+
+
+class QuotaParsingTests(unittest.TestCase):
+    """Unit tests for ``quota.py`` Google 429 detail parsing."""
+
+    @classmethod
+    def setUpClass(cls):
+        _load_plugin_package()
+        from antigravity_acp import quota
+
+        cls.quota = quota
+
+    def test_parse_duration_seconds(self):
+        parse = self.quota.parse_duration_seconds
+        self.assertEqual(parse("41s"), 41.0)
+        self.assertEqual(parse("1.5s"), 1.5)
+        self.assertEqual(parse("2h3m4s"), 7384.0)
+        self.assertEqual(parse("500ms"), 0.5)
+        self.assertEqual(parse({"seconds": "3", "nanos": 500000000}), 3.5)
+        self.assertIsNone(parse("soon"))
+        self.assertIsNone(parse(True))
+
+    def test_parse_nested_json_string_details(self):
+        details = self.quota.parse_quota_details(_google_quota_rpc_error("RATE_LIMIT_EXCEEDED", retry_delay="7s"), now=1000.0)
+        self.assertEqual(details["http_status"], 429)
+        self.assertEqual(details["status"], "RESOURCE_EXHAUSTED")
+        self.assertIn("RATE_LIMIT_EXCEEDED", details["reasons"])
+        self.assertEqual(details["retry_after"], 7.0)
+        self.assertEqual(details["reset_at"], 1007.0)
+        self.assertEqual(self.quota.classify_quota(details), "rate")
+
+    def test_reset_timestamp_and_text_delay(self):
+        details = self.quota.parse_quota_details(
+            {"message": "x", "data": {"error": {"code": 429, "details": [{"metadata": {"quotaResetTimeStamp": "2030-01-01T00:00:00Z"}}]}}},
+            now=1000.0,
+        )
+        self.assertGreater(details["reset_at"], 1.8e9)
+        self.assertEqual(self.quota.classify_quota(details), "hard")
+
+        text_only = self.quota.parse_quota_details("You have exhausted your capacity on this model. Your quota will reset after 1h5m.", now=0.0)
+        self.assertEqual(text_only["retry_after"], 3900.0)
+        self.assertEqual(self.quota.classify_quota(text_only), "hard")
+        self.assertIn("retry in 1h5m", self.quota.summarize_quota(text_only, now=0.0))
+
+    def test_non_quota_errors_yield_nothing(self):
+        self.assertEqual(self.quota.parse_quota_details({"code": -32602, "message": "Invalid params"}), {})
+        self.assertIsNone(self.quota.classify_quota({}))
+
+
 class ClientProtocolTests(unittest.TestCase):
     """Mocked ACP protocol tests for ``AntigravityACPClient``."""
 
@@ -524,6 +587,50 @@ class ClientProtocolTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 client2._spawn()
         self.assertTrue(spawned_proc.terminated)
+
+    def test_session_prompt_quota_error_surfaces_rpc_data(self):
+        session_payload = _sample_session_payload()
+        rpc_error = _google_quota_rpc_error("QUOTA_EXHAUSTED", reset_delay="2h")
+
+        def handler(msg, emit, proc):
+            method = msg["method"]
+            if method == "initialize":
+                emit({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                emit({"jsonrpc": "2.0", "id": msg["id"], "result": session_payload})
+            elif method == "session/prompt":
+                emit({"jsonrpc": "2.0", "id": msg["id"], "error": rpc_error})
+            else:
+                emit({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+
+        from antigravity_acp.client import AntigravityACPError
+
+        client = self._make_client_with_fake_proc(_FakeACPProcess(handler))
+        with self.assertLogs("antigravity_acp.client", level="WARNING"):
+            with self.assertRaises(AntigravityACPError) as ctx:
+                client.chat.completions.create(
+                    model="antigravity-acp/gemini-4-neon",
+                    messages=[{"role": "user", "content": "hi"}],
+                    timeout=10,
+                )
+        exc = ctx.exception
+        text = str(exc)
+        self.assertIn("session/prompt failed", text)
+        self.assertIn("code=-32603", text)
+        self.assertIn("reason=QUOTA_EXHAUSTED", text)
+        self.assertIn("retry in 2h", text)
+        self.assertIn("kind=hard", text)
+        self.assertIn("data=", text)
+        self.assertEqual(exc.status_code, 429)
+        self.assertEqual(exc.quota_kind, "hard")
+        self.assertEqual(exc.rpc_code, -32603)
+        self.assertEqual(exc.body["error"]["retry_after"], 7200.0)
+
+    def test_request_error_truncates_large_data(self):
+        client = self.AntigravityACPClient(command="agy", args=["acp", "--stdio"])
+        text = client._request_error("session/prompt", {"code": -32603, "message": "boom", "data": "x" * 10_000})
+        self.assertIn("...(truncated)", text)
+        self.assertLess(len(text), 2_500)
 
     def test_early_exit_error_guidance(self):
         client = self.AntigravityACPClient(command="agy", args=["acp", "--stdio"])
@@ -973,9 +1080,79 @@ class ProfileTests(unittest.TestCase):
         quota_res = self.profile.classify_api_error(
             RuntimeError("fail"), message="HTTP 429 RESOURCE_EXHAUSTED quota exceeded"
         )
-        self.assertEqual(quota_res, {"reason": "rate_limit", "retryable": True, "should_fallback": True})
+        self.assertEqual(quota_res["reason"], "rate_limit")
+        self.assertTrue(quota_res["retryable"])
+        self.assertTrue(quota_res["should_fallback"])
+        self.assertEqual(quota_res["error_context"]["antigravity_quota_kind"], "rate")
 
         self.assertIsNone(self.profile.classify_api_error(RuntimeError("fail"), message="network reset"))
+
+    def test_classify_hard_quota_capacity_and_short_throttle(self):
+        from antigravity_acp.client import AntigravityACPError
+
+        hard_err = AntigravityACPError(
+            "Antigravity ACP session/prompt failed",
+            method="session/prompt",
+            error=_google_quota_rpc_error("QUOTA_EXHAUSTED", reset_delay="3h2m1s"),
+        )
+        hard = self.profile.classify_api_error(hard_err, status_code=hard_err.status_code, message=str(hard_err))
+        self.assertEqual(hard["reason"], "billing")
+        self.assertFalse(hard["retryable"])
+        self.assertTrue(hard["should_fallback"])
+        self.assertTrue(hard["error_context"]["quota_exhausted"])
+        self.assertGreater(hard["error_context"]["reset_at"], 0)
+        self.assertGreater(hard["error_context"]["retry_after"], 3 * 3600)
+
+        daily = self.profile.classify_api_error(
+            RuntimeError("x"),
+            message="429 Quota exceeded for quota metric 'Generate requests' and limit 'GenerateRequestsPerDayPerProject'",
+        )
+        self.assertEqual(daily["reason"], "billing")
+
+        capacity = self.profile.classify_api_error(
+            RuntimeError("x"), message="429 RESOURCE_EXHAUSTED: No capacity available for model gemini-4-hydrogen"
+        )
+        self.assertEqual(capacity["reason"], "overloaded")
+        self.assertTrue(capacity["retryable"])
+
+        short_err = AntigravityACPError(
+            "Antigravity ACP session/prompt failed",
+            method="session/prompt",
+            error=_google_quota_rpc_error("RATE_LIMIT_EXCEEDED", retry_delay="12s"),
+        )
+        short = self.profile.classify_api_error(short_err, status_code=429, message=str(short_err))
+        self.assertEqual(short["reason"], "rate_limit")
+        self.assertTrue(short["retryable"])
+        self.assertAlmostEqual(short["error_context"]["retry_after"], 12.0)
+
+        long_wait = AntigravityACPError(
+            "Antigravity ACP session/prompt failed",
+            method="session/prompt",
+            error=_google_quota_rpc_error("RATE_LIMIT_EXCEEDED", retry_delay="900s"),
+        )
+        self.assertEqual(self.profile.classify_api_error(long_wait, status_code=429)["reason"], "billing")
+
+        # A quota message mentioning OAuth must not be misread as an auth failure.
+        oauth_quota = self.profile.classify_api_error(
+            RuntimeError("x"), message="oauth client quota: You have exhausted your capacity on this model."
+        )
+        self.assertEqual(oauth_quota["reason"], "billing")
+
+    def test_hermes_classifier_routes_hard_quota_to_immediate_fallback(self):
+        from agent.error_classifier import FailoverReason, classify_api_error
+        from antigravity_acp.client import AntigravityACPError
+
+        err = AntigravityACPError(
+            "Antigravity ACP session/prompt failed",
+            method="session/prompt",
+            error=_google_quota_rpc_error("QUOTA_EXHAUSTED", reset_delay="45m"),
+        )
+        with mock.patch("providers.get_provider_profile", return_value=self.profile):
+            verdict = classify_api_error(err, provider="antigravity-acp", model="gemini-4-hydrogen")
+        self.assertEqual(verdict.reason, FailoverReason.billing)
+        self.assertFalse(verdict.retryable)
+        self.assertTrue(verdict.should_fallback)
+        self.assertIn("reset_at", verdict.error_context)
 
     def test_supported_efforts_context_length_and_cache_invalidation(self):
         self.assertEqual(self.profile.supported_reasoning_efforts("gemini-4-neon"), ("low", "medium", "high", "xhigh"))

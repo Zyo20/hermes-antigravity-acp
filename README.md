@@ -30,7 +30,7 @@ Copy the plugin runtime files into your Hermes user plugins directory:
 
 ```bash
 mkdir -p ~/.hermes/plugins/model-providers/antigravity-acp
-cp __init__.py catalog.py client.py profile.py plugin.yaml README.md \
+cp __init__.py catalog.py client.py profile.py quota.py plugin.yaml README.md \
   ~/.hermes/plugins/model-providers/antigravity-acp/
 ```
 
@@ -58,6 +58,26 @@ In chat:
 
 - Use `/reasoning` to adjust `thought_level` (`low`, `medium`, `high`, `xhigh` depending on the selected model).
 - Use `/usage` to view your Antigravity subscription tier and process-local session token usage (`input`, `output`, `cached`, `thought`).
+
+## Quota / `429 RESOURCE_EXHAUSTED` handling
+
+`agy acp` forwards Google quota failures as JSON-RPC errors. The plugin parses the `google.rpc` details
+(`ErrorInfo.reason`, quota metric/id, `RetryInfo.retryDelay`, `quotaResetDelay` / `quotaResetTimeStamp`)
+and appends them to the error text, e.g.:
+
+```
+Antigravity ACP session/prompt failed: ... [code=-32603 | status=RESOURCE_EXHAUSTED; reason=QUOTA_EXHAUSTED; retry in 2h; resets 2026-11-28T14:00:00Z; kind=hard | data={...}]
+```
+
+Classification for Hermes's retry/fallback loop:
+
+| Kind | Trigger | Hermes verdict |
+| --- | --- | --- |
+| `hard` | `QUOTA_EXHAUSTED`, a per-day quota, "quota will reset after ...", or a declared wait > 120 s | `billing`: no retries, fall back now, primary cooled down until `reset_at` |
+| `capacity` | `MODEL_CAPACITY_EXHAUSTED` / "no capacity available" | `overloaded`: back off, then fall back |
+| `rate` | short `RATE_LIMIT_EXCEEDED` / bare 429 | `rate_limit`: back off (honours `retry_after`), then fall back |
+
+Configure `fallback_providers` in Hermes so a hard quota has somewhere to go.
 
 ## Environment Overrides
 
