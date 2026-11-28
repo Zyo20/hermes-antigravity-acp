@@ -5,9 +5,12 @@
   Push straight to `main`; don't open PRs. `hermes plugins update` pulls from `main`.
 - **Local repo:** `/home/intern01/.gemini/antigravity/scratch/hermes-antigravity-acp`
 - **Local Hermes plugin:** `/home/intern01/.hermes/plugins/model-providers/antigravity-acp`
-- **VPS (`ssh vps`, `sudo -u kira -i`):** plugin in `/home/kira/.hermes/plugins/antigravity-acp`, config in
-  `/home/kira/.hermes/config.yaml`, logs in `/home/kira/.hermes/logs/{agent,errors,gateway}.log`.
-  `agy` 1.5.19 is at `/home/kira/.local/bin/agy`.
+- **VPS (`ssh <VPS_HOST>`, `sudo -u <VPS_USER> -i`):** plugin in `<VPS_HOME>/.hermes/plugins/antigravity-acp`, config in
+  `<VPS_HOME>/.hermes/config.yaml`, logs in `<VPS_HOME>/.hermes/logs/{agent,errors,gateway}.log`.
+  `agy` 1.5.19 is at `<VPS_HOME>/.local/bin/agy`.
+
+Placeholders: `<VPS_HOST>` = SSH alias of the VPS, `<VPS_USER>` = account running the Hermes gateway,
+`<VPS_HOME>` = that account's home directory.
 
 ## Files
 | File | Purpose |
@@ -105,10 +108,10 @@ hermes gateway restart
 
 Inspect recent calls on the VPS:
 ```bash
-grep "Antigravity ACP call:" /home/kira/.hermes/logs/agent.log | tail -3 | grep -oE "warm=.*\] |warm=[^ ]+|elapsed=[^ ]+|prompt=[^ ]+|usage\([^)]*\)"
+grep "Antigravity ACP call:" <VPS_HOME>/.hermes/logs/agent.log | tail -3 | grep -oE "warm=.*\] |warm=[^ ]+|elapsed=[^ ]+|prompt=[^ ]+|usage\([^)]*\)"
 ```
 ```bash
-grep "Antigravity ACP call:" /home/kira/.hermes/logs/errors.log | tail -5
+grep "Antigravity ACP call:" <VPS_HOME>/.hermes/logs/errors.log | tail -5
 ```
 
 Probe `agy` directly, bypassing Hermes (prints every ACP message with timings; the optional 2nd argument is a file sent as `systemPrompt.append`):
